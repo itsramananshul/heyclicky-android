@@ -1,181 +1,126 @@
-## This fork: Clicky for Android
+# Clicky for Android
 
-An Android port of Clicky lives in [`android/`](android/README.md). Talk to it, and it sees your screen, points at what to tap, or taps, types and scrolls through the steps for you. Get the APK from [the latest release](https://github.com/itsramananshul/heyclicky-android/releases/latest). [Watch the one-minute demo](android/docs/clicky-android-demo.mp4).
+[![Watch the one-minute demo, recorded on a real phone](android/docs/demo-poster.jpg)](android/docs/clicky-android-demo.mp4)
 
-This is an unofficial community port by Anshul Raman, not made by the HeyClicky team.
+▶ **[Watch the one-minute demo](android/docs/clicky-android-demo.mp4)**, recorded on a real phone (Samsung Galaxy M30s, Android 11) and shown at 2× speed.
 
----
+Clicky is an AI buddy that lives on your phone. It floats as a small bubble over whatever app you're in. Just talk to it: it sees your screen, answers out loud, and can use your phone for you.
 
-## Get HeyClicky for Mac and Windows
+- **Ask it to do something** ("set a timer for 3 minutes") and it does it. It opens the app, then taps, types and scrolls one step at a time until the job is done.
+- **Ask it how** ("how do I start the stopwatch? show me") and a blue cursor flies over and points at exactly what to tap. After each tap, it shows you the next step.
+- **No wake word.** It listens while it's on, so you just talk. Saying "hey clicky" first is fine but not needed.
+- **Bring your own model.** It works with any OpenAI-compatible endpoint and any model that can see images.
 
-The official app is **[HeyClicky](https://www.heyclicky.com/)**, an AI buddy for Mac and Windows, made by me and the team.
+This is an Android port of [Clicky](https://github.com/farzaa/clicky) by Farza. It's an unofficial community project by Anshul Raman, not made by the HeyClicky team. The official HeyClicky apps for Mac and Windows are at [heyclicky.com](https://www.heyclicky.com/).
 
-- **Mac:** [download HeyClicky for Mac](https://www.heyclicky.com/for-mac) (macOS 14.2 or later)
-- **Windows:** [download HeyClicky for Windows](https://www.heyclicky.com/for-windows) (Windows 10 and 11)
+## Install
 
-Those are the only official downloads. Other Windows apps built from this repo are community ports, not made by us.
+1. Download the APK from the [latest release](https://github.com/itsramananshul/heyclicky-android/releases/latest) on your phone. It needs **Android 11 or later**.
+2. Open it and allow your browser or file manager to install apps when Android asks.
+3. You'll need an API key for an OpenAI-compatible endpoint with a vision model.
 
----
+## Using it
 
-Update: April 27, 2026.
+1. Open Clicky. Allow **float over your apps** and **hear you**. Optionally turn on **tap for you** (so it can act for you) and **show that it's on**.
+2. Under **your ai**, enter an OpenAI-compatible base URL (the app appends `/chat/completions`), an API key, and a model that accepts images.
+3. Tap **start clicky** and accept Android's "share your screen" dialog.
+4. In any app, just talk: "set an alarm for 6:30", "what does this button do?", "start the stopwatch". Clicky ignores speech that isn't meant for it, like you talking to someone else.
 
-Hi there! I'm Farza, the guy that made Clicky.
+The bubble:
 
-The existing codebase remains open source. Tinker with it, make it yours, start a company out of it, do whatever you want I don't mind. But, for all the new stuff I'm hacking on, gonna keep it private. To get the latest version, HeyClicky for Mac or Windows, go to [heyclicky.com](https://www.heyclicky.com/).
+- **Say** "stop" to stop a task, or **tap** the bubble to stop anything, including a spoken answer. Clicky doesn't listen while it talks, so it never hears itself.
+- **Tap** the bubble when it's idle to type a question instead.
+- **Hold** the bubble to talk when **just talk** is off.
+- **Drag** the bubble anywhere. It snaps to the nearest edge.
 
-I also tweeted about this [here](https://x.com/FarzaTV/status/2043402737828962489).
+On Android 13 and later, a sideloaded app's **tap for you** switch is greyed out at first ("restricted setting"). Open Clicky's App info, tap ⋮ → **Allow restricted settings**, then turn it on.
 
-Go crazy with this repo!! It's an MIT license.
+## How it works
 
-# Hi, this is Clicky.
-It's an AI teacher that lives as a buddy next to your cursor. It can see your screen, talk to you, and even point at stuff. Kinda like having a real teacher next to you.
+Clicky runs the same loop as the Mac app: you talk → it takes a screenshot → the AI looks at it → Clicky speaks, points or acts.
 
-Download HeyClicky for free for [Mac](https://www.heyclicky.com/for-mac) or [Windows](https://www.heyclicky.com/for-windows).
+**Doing.** With **tap for you** on, each AI reply carries one action: tap, type, scroll, open an app, go back, go home, or wait for loading. Clicky does it, takes a fresh screenshot and asks again, until the AI says the task is done. A caption shows what it's doing. If it taps the wrong thing, the next screenshot shows it, and the AI corrects itself.
 
-Here's the [original tweet](https://x.com/FarzaTV/status/2041314633978659092) that kinda blew up for a demo for more context.
+**Showing.** When you ask how to do something, it points instead of acting. It watches for your tap, then points at the next step.
 
-![Clicky — an ai buddy that lives on your mac](clicky-demo.gif)
+Talking mid-task counts as feedback on that task. Touching the screen while Clicky is acting hands control back to you.
 
-This is the open-source version of Clicky for those that want to hack on it, build their own features, or just see how it works under the hood.
+**Staying in charge.** The AI is told never to do the final step that sends, posts, buys, pays, deletes or changes account settings, and never to answer a permission prompt. It points at those and leaves the tap to you. That's an instruction, not a guarantee, so watch what it does. Some things are enforced on the phone itself:
 
-## Get started with Claude Code
+- Clicky won't type into password fields.
+- Android ignores taps on permission buttons while Clicky's overlay is up.
+- Clicky stops a task it's doing after 30 actions, and a task it's showing you after two minutes without a tap.
 
-The fastest way to get this running is with [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
+**Privacy.** Clicky hides its own bubble for the instant it grabs a frame, so the AI sees only your app. It takes screenshots only while it is answering you or working on a task. Frames between questions are dropped, never stored or sent. Speech recognition prefers the phone's on-device recognizer and listens only while Clicky is on.
 
-Once you get Claude running, paste this:
+**Speed.** Each step is one round trip to the AI. With `qwen3.8-flash` a step takes about 2–3 seconds. Clicky asks the model to skip hidden reasoning (`reasoning_effort: "none"`), and drops that setting if the endpoint rejects it. Steps Clicky carries out itself show a caption instead of speaking, so they don't wait on text-to-speech.
 
-```
-Hi Claude.
+## Known limits
 
-Clone https://github.com/farzaa/clicky.git into my current directory.
+- **Some apps hide all overlays.** Android Settings, banking apps and a few others hide third-party bubbles to stop tapjacking, so the bubble disappears there. Screens marked secure (passwords, some banking views) show up black in the screenshot.
+- **Taps are only as accurate as the model.** On Clock and YouTube, `gemini-4-argon`, `qwen3.8-flash` and `deepseek-v4.1-flash` hit the right controls, and fix a miss on the next step. Small, packed keys like a calculator keypad are often missed by one key.
+- **Typing into some apps needs Android 13 or later.** On older versions, some text fields (YouTube's search box, for one) refuse text set through accessibility.
+- **Permission prompts are always yours.** Android hides overlays over them, and a covered permission button ignores taps.
+- **The mic stays on while Clicky runs.** Android shows its green mic dot, and Clicky hears everyone in the room. It ignores most talk that isn't meant for it, but not all. Turn off **just talk** to listen only while you hold the bubble.
+- **Screen sharing needs your OK each time.** Android asks every time Clicky starts, and some versions stop sharing when the phone locks. Clicky turns itself off when sharing ends.
 
-Then read the CLAUDE.md. I want to get Clicky running locally on my Mac.
+## Build it yourself
 
-Help me set up everything — the Cloudflare Worker with my own API keys, the proxy URLs, and getting it building in Xcode. Walk me through it.
-```
-
-That's it. It'll clone the repo, read the docs, and walk you through the whole setup. Once you're running you can just keep talking to it — build features, fix bugs, whatever. Go crazy.
-
-## Manual setup
-
-If you want to do it yourself, here's the deal.
-
-### Prerequisites
-
-- macOS 14.2+ (for ScreenCaptureKit)
-- Xcode 15+
-- Node.js 18+ (for the Cloudflare Worker)
-- A [Cloudflare](https://cloudflare.com) account (free tier works)
-- API keys for: [Anthropic](https://console.anthropic.com), [AssemblyAI](https://www.assemblyai.com), [ElevenLabs](https://elevenlabs.io)
-
-### 1. Set up the Cloudflare Worker
-
-The Worker is a tiny proxy that holds your API keys. The app talks to the Worker, the Worker talks to the APIs. This way your keys never ship in the app binary.
+You need JDK 21 and the Android SDK (platform `android-37.2`).
 
 ```bash
-cd worker
-npm install
+cd android
+./gradlew testDebugUnitTest assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Now add your secrets. Wrangler will prompt you to paste each one:
+Debug builds can also call a plain-HTTP proxy on your computer (`10.0.2.2`, `localhost`). Release builds use HTTPS only.
+
+A signed release build reads its key from `android/keystore.properties` (git-ignored, with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`). Without that file, `assembleRelease` makes an unsigned APK.
 
 ```bash
-npx wrangler secret put ANTHROPIC_API_KEY
-npx wrangler secret put ASSEMBLYAI_API_KEY
-npx wrangler secret put ELEVENLABS_API_KEY
+./gradlew assembleRelease   # app/build/outputs/apk/release/
 ```
 
-For the ElevenLabs voice ID, open `wrangler.toml` and set it there (it's not sensitive):
+## From the Mac app to Android
 
-```toml
-[vars]
-ELEVENLABS_VOICE_ID = "your-voice-id-here"
-```
+| Mac | Android |
+|-----|---------|
+| Menu bar panel | Setup screen (`MainActivity`) plus a floating bubble |
+| ctrl + option push-to-talk | Just talk (always listening), or press and hold the bubble |
+| ScreenCaptureKit screenshot | `MediaProjection` screen sharing, one frame grabbed per question |
+| Full-screen `NSPanel` overlay | `TYPE_APPLICATION_OVERLAY` window that passes touches through |
+| AssemblyAI / Apple Speech | Android `SpeechRecognizer` (on-device where available) |
+| ElevenLabs | Android `TextToSpeech` |
+| Claude via the Worker | Any OpenAI-compatible endpoint with a vision model (set in the app) |
+| — | An accessibility service that taps, types and scrolls for you (optional) |
 
-Deploy it:
+It keeps the Mac app's prompt voice, its `[POINT:x,y:label]` tag and its `#3380FF` blue cursor, and adds action tags for doing tasks.
 
-```bash
-npx wrangler deploy
-```
+## Code map
 
-It'll give you a URL like `https://your-worker-name.your-subdomain.workers.dev`. Copy that.
+All Android code is in [`android/app/src/main/java/dev/clicky/android/`](android/app/src/main/java/dev/clicky/android/).
 
-### 2. Run the Worker locally (for development)
+| File | What it does |
+|------|---------|
+| `ClickyOverlayService.kt` | The foreground service at the centre of the app. Owns the bubble, the cursor overlay, screen sharing, voice and the step loop: screenshot → AI → point, act, or finish. |
+| `ScreenCaptureSession.kt` | Mirrors the screen at about 1280px. Keeps only the newest frame, and encodes a JPEG on request once the screen has been still for a moment. |
+| `ClickyAccessibilityService.kt` | "Tap for you": taps and swipes, types (never into password fields), and goes back or home. |
+| `AppLauncher.kt` | Opens an installed app by the name the AI gives (`[OPEN:clock]`). |
+| `VoiceInput.kt` | Speech recognition for always-listening and hold-to-talk. Restarts between sentences and pauses while Clicky speaks. |
+| `HeardSpeech.kt` | Strips an optional "hey clicky" and spots "stop"-type phrases. |
+| `CursorOverlayView.kt` | The blue cursor's curved flight, its label, the target pulse and the caption. |
+| `BuddyBubbleView.kt` | The bubble: tap, hold, drag, and its idle, listening, thinking and speaking looks. |
+| `TypeQuestionPanel.kt` | The "ask clicky" text box over the current app. |
+| `ClickyVoice.kt` | Text-to-speech. |
+| `VisionChatClient.kt` | The OpenAI-compatible `/chat/completions` call with the screenshot. |
+| `CompanionPrompt.kt` | The system prompt, the reply-tag parser, and mapping screenshot positions to the screen. |
+| `ClickySettings.kt` | The saved AI endpoint and the "just talk" switch. |
+| `MainActivity.kt` | The setup screen: permissions, talking, AI endpoint, start and stop. |
+| `ClickyColors.kt`, `Dimensions.kt` | Colours shared by the setup screen and the overlays, and `dp` conversion. |
 
-If you want to test changes to the Worker without deploying:
+## Credits and license
 
-```bash
-cd worker
-npx wrangler dev
-```
+Clicky was made by [Farza](https://x.com/farzatv) and released under the MIT license; see [LICENSE](LICENSE). This port keeps that license. The original Mac app's source is still in this repo (`leanring-buddy/` and `worker/`, described in [CLAUDE.md](CLAUDE.md)), and upstream lives at [farzaa/clicky](https://github.com/farzaa/clicky).
 
-This starts a local server (usually `http://localhost:8787`) that behaves exactly like the deployed Worker. You'll need to create a `.dev.vars` file in the `worker/` directory with your keys:
-
-```
-ANTHROPIC_API_KEY=sk-ant-...
-ASSEMBLYAI_API_KEY=...
-ELEVENLABS_API_KEY=...
-ELEVENLABS_VOICE_ID=...
-```
-
-Then update the proxy URLs in the Swift code to point to `http://localhost:8787` instead of the deployed Worker URL while developing. Grep for `clicky-proxy` to find them all.
-
-### 3. Update the proxy URLs in the app
-
-The app has the Worker URL hardcoded in a few places. Search for `your-worker-name.your-subdomain.workers.dev` and replace it with your Worker URL:
-
-```bash
-grep -r "clicky-proxy" leanring-buddy/
-```
-
-You'll find it in:
-- `CompanionManager.swift` — Claude chat + ElevenLabs TTS
-- `AssemblyAIStreamingTranscriptionProvider.swift` — AssemblyAI token endpoint
-
-### 4. Open in Xcode and run
-
-```bash
-open leanring-buddy.xcodeproj
-```
-
-In Xcode:
-1. Select the `leanring-buddy` scheme (yes, the typo is intentional, long story)
-2. Set your signing team under Signing & Capabilities
-3. Hit **Cmd + R** to build and run
-
-The app will appear in your menu bar (not the dock). Click the icon to open the panel, grant the permissions it asks for, and you're good.
-
-### Permissions the app needs
-
-- **Microphone** — for push-to-talk voice capture
-- **Accessibility** — for the global keyboard shortcut (Control + Option)
-- **Screen Recording** — for taking screenshots when you use the hotkey
-- **Screen Content** — for ScreenCaptureKit access
-
-## Architecture
-
-If you want the full technical breakdown, read `CLAUDE.md`. But here's the short version:
-
-**Menu bar app** (no dock icon) with two `NSPanel` windows — one for the control panel dropdown, one for the full-screen transparent cursor overlay. Push-to-talk streams audio over a websocket to AssemblyAI, sends the transcript + screenshot to Claude via streaming SSE, and plays the response through ElevenLabs TTS. Claude can embed `[POINT:x,y:label:screenN]` tags in its responses to make the cursor fly to specific UI elements across multiple monitors. All three APIs are proxied through a Cloudflare Worker.
-
-## Project structure
-
-```
-leanring-buddy/          # Swift source (yes, the typo stays)
-  CompanionManager.swift    # Central state machine
-  CompanionPanelView.swift  # Menu bar panel UI
-  ClaudeAPI.swift           # Claude streaming client
-  ElevenLabsTTSClient.swift # Text-to-speech playback
-  OverlayWindow.swift       # Blue cursor overlay
-  AssemblyAI*.swift         # Real-time transcription
-  BuddyDictation*.swift     # Push-to-talk pipeline
-worker/                  # Cloudflare Worker proxy
-  src/index.ts              # Three routes: /chat, /tts, /transcribe-token
-CLAUDE.md                # Full architecture doc (agents read this)
-```
-
-## Contributing
-
-PRs welcome. If you're using Claude Code, it already knows the codebase — just tell it what you want to build and point it at `CLAUDE.md`.
-
-Got feedback? DM me on X [@farzatv](https://x.com/farzatv).
+For HeyClicky on your computer, get the official apps for [Mac](https://www.heyclicky.com/for-mac) and [Windows](https://www.heyclicky.com/for-windows).
