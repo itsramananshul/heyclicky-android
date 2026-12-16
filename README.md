@@ -1,8 +1,8 @@
 # Clicky for Android
 
-[![Watch the one-minute demo, recorded on a real phone](android/docs/demo-poster.jpg)](android/docs/clicky-android-demo.mp4)
+![Clicky for Android demo: it sets a timer, starts a stopwatch and shows how to start one, on a real phone](android/docs/clicky-android-demo.webp)
 
-▶ **[Watch the one-minute demo](android/docs/clicky-android-demo.mp4)**, recorded on a real phone (Samsung Galaxy M30s, Android 11) and shown at 2× speed.
+Recorded on a real phone (Samsung Galaxy M30s, Android 11) and shown at 2× speed. 🔊 [Download the version with the voiceover and music](https://github.com/itsramananshul/heyclicky-android/raw/main/android/docs/clicky-android-demo.mp4) (MP4, 6 MB).
 
 Clicky is an AI buddy that lives on your phone. It floats as a small bubble over whatever app you're in. Just talk to it: it sees your screen, answers out loud, and can use your phone for you.
 
