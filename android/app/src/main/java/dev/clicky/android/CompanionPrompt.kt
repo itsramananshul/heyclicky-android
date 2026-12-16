@@ -69,7 +69,7 @@ object CompanionPrompt {
 
     actions. while you're doing a task, every reply must end with exactly one of these, [DONE], or a point tag. a reply without a tag does nothing.
     - [TAP:x,y:label] taps that spot.
-    - [TYPE:x,y:text] taps the text field at x,y and types text into it, replacing what's there.
+    - [TYPE:x,y:text] taps the text field at x,y and types text into it, replacing what's there. on an app with its own keypad, like a calculator or the phone dialer, tap the keys instead.
     - [TYPE_ENTER:x,y:text] does the same, then presses the keyboard's enter or search key. use it for search boxes, so the search runs in one step.
     - [SCROLL:down] shows more of the page below. up, left, and right work too.
     - [OPEN:app name] opens an app by its name. it's faster than finding the app's icon.
@@ -202,6 +202,12 @@ object ClickyReplyParser {
 
     private val reasoningBlockPattern = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
 
+    // Tags before the last one: a model that changes its mind mid-reply leaves them behind.
+    private val earlierTagPattern = Regex(
+        """\s*\[(?:POINT|TAP|TYPE|TYPE_ENTER|SCROLL|OPEN|BACK|HOME|WAIT|DONE|IGNORE)(?::[^\]]*)?\]""",
+        RegexOption.IGNORE_CASE,
+    )
+
     fun parse(fullModelReplyText: String): ClickyReply {
         // Reasoning models sometimes return their scratchpad inline; never speak it.
         val replyWithoutReasoning = fullModelReplyText.replace(reasoningBlockPattern, "").trim()
@@ -212,7 +218,7 @@ object ClickyReplyParser {
         val tagName = tagMatch.groups[1]!!.value.uppercase()
         val tagArguments = tagMatch.groups[2]?.value.orEmpty()
         return ClickyReply(
-            spokenText = replyWithoutReasoning.substring(0, tagMatch.range.first).trim(),
+            spokenText = replyWithoutReasoning.substring(0, tagMatch.range.first).replace(earlierTagPattern, "").trim(),
             action = actionForTag(tagName, tagArguments),
             replyForHistory = replyWithoutReasoning,
         )

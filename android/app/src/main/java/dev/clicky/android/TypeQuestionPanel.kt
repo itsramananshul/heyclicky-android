@@ -62,8 +62,11 @@ class TypeQuestionPanel(
             onQuestionSubmitted(typedQuestion)
         }
 
-        questionEditText.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEND) {
+        // Keyboards that don't turn Enter into the "send" action (Samsung's, or a
+        // hardware one) deliver it as a plain Enter key event instead.
+        questionEditText.setOnEditorActionListener { _, actionId, keyEvent ->
+            val isEnterKey = actionId == EditorInfo.IME_NULL && keyEvent?.keyCode == KeyEvent.KEYCODE_ENTER
+            if (actionId == EditorInfo.IME_ACTION_SEND || isEnterKey) {
                 submitTypedQuestion()
                 true
             } else {

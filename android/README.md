@@ -79,7 +79,8 @@ Because a sideloaded APK isn't from a store, Android 13+ greys out **tap for you
 ## Known limits
 
 - **Android Settings, banking apps and some others hide all third-party overlays** to stop tapjacking. The bubble disappears in those apps. Screens marked secure (passwords, some banking views) show up black in the screenshot.
-- **Pointing and tapping are only as accurate as the model's coordinates.** Tested on Clock and YouTube: `gemini-4-argon` and `qwen3.8-flash` both hit the right controls; a miss shows up in the next screenshot and the AI corrects it. Snapping to real button positions from the accessibility tree would make it exact.
+- **Pointing and tapping are only as accurate as the model's coordinates.** Tested on Clock and YouTube: `gemini-4-argon`, `qwen3.8-flash` and `deepseek-v4.1-flash` hit the right controls; a miss shows up in the next screenshot and the AI corrects it. Small, packed keys (a calculator keypad) are often missed by a key. Snapping to real button positions from the accessibility tree would make it exact.
+- **Typing into some apps needs Android 13 or later.** Below that, Clicky can only set text through accessibility, which some fields refuse (YouTube's search box does), so it can't type there.
 - **Android hides overlays over permission prompts**, and a covered permission button ignores taps, so those are always yours to answer.
-- Always listening keeps the microphone on while Clicky runs (Android shows its green mic dot). Turn off **just talk** to listen only while you hold the bubble.
+- Always listening keeps the microphone on while Clicky runs (Android shows its green mic dot), and it hears everyone in the room. It ignores most talk that isn't meant for it, but not all. Turn off **just talk** to listen only while you hold the bubble.
 - Android asks for screen-sharing consent each time Clicky is started, and some versions stop sharing when the phone locks. Clicky turns itself off when sharing ends.

@@ -42,6 +42,13 @@ class ClickyReplyParserTest {
     }
 
     @Test
+    fun onlyTheLastTagActsAndEarlierTagsAreNeverSpoken() {
+        val reply = ClickyReplyParser.parse("typing it. [TYPE:270,90:lofi] wrong spot, fixing. [TAP:290,163:search]")
+        assertEquals(ClickyAction.Tap(ScreenshotPixelCoordinate(290.0, 163.0), "search"), reply.action)
+        assertEquals("typing it. wrong spot, fixing.", reply.spokenText)
+    }
+
+    @Test
     fun historyKeepsTheTagSoTheModelKeepsUsingTags() {
         assertEquals("tapping add. [TAP:1,2:add]", ClickyReplyParser.parse("tapping add. [TAP:1,2:add]").replyForHistory)
     }
