@@ -1,6 +1,6 @@
 ## This fork: Clicky for Android
 
-An Android port of Clicky lives in [`android/`](android/README.md). Talk to it, and it sees your screen, points at what to tap, or taps, types and scrolls through the steps for you. Get the APK from [the latest release](https://github.com/itsramananshul/heyclicky-android/releases/latest).
+An Android port of Clicky lives in [`android/`](android/README.md). Talk to it, and it sees your screen, points at what to tap, or taps, types and scrolls through the steps for you. Get the APK from [the latest release](https://github.com/itsramananshul/heyclicky-android/releases/latest). [Watch the one-minute demo](android/docs/clicky-android-demo.mp4).
 
 This is an unofficial community port by Anshul Raman, not made by the HeyClicky team.
 

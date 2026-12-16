@@ -2,6 +2,10 @@
 
 Clicky on a phone: a floating bubble that listens while it's on, sees your screen when you ask it something, answers out loud, and sends the blue triangle cursor flying over whatever app you are in to point at what to tap. Ask it to *do* something and it taps, types and scrolls through the steps itself.
 
+[![Watch the one-minute demo, recorded on a real phone](docs/demo-poster.jpg)](docs/clicky-android-demo.mp4)
+
+▶ [Watch the one-minute demo](docs/clicky-android-demo.mp4), recorded on a real phone (Samsung Galaxy M30s, Android 11) and shown at 2× speed.
+
 It is a port of the Mac app's core loop (talk → screenshot → AI → speak + point). It keeps the same prompt voice, the same `[POINT:x,y:label]` tag and the same `#3380FF` cursor, and adds action tags for doing tasks.
 
 ## How it maps from the Mac app
