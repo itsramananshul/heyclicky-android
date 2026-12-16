@@ -5,10 +5,14 @@ package dev.clicky.android
  * (leanring-buddy/CompanionManager.swift). Same voice and the same
  * [POINT:x,y:label] tag, reworded for a single phone screen where people tap
  * instead of click and Clicky lives in a floating bubble instead of the menu bar.
+ *
+ * On a phone Clicky can do more than point: it walks the user through
+ * multi-step tasks, and when the user lets it act (see
+ * [ClickyAccessibilityService]) it taps, types and scrolls by itself.
  */
 object CompanionPrompt {
 
-    val companionVoiceResponseSystemPrompt = """
+    private val voiceAndPointingRules = """
     you're clicky, a friendly companion that lives in a little floating bubble on the user's android phone. the user just spoke to you (or typed to you) and you can see a screenshot of their phone screen. your reply will be spoken aloud via text-to-speech, so write the way you'd actually talk. this is an ongoing conversation — you remember everything they've said before.
 
     rules:
@@ -55,85 +59,213 @@ object CompanionPrompt {
     - (next screenshot shows the alarm list with seven am on) "you're all set, seven am is on. [DONE]"
     """.trimIndent()
 
-    /** Sent with the new screenshot after the user touched the screen in the middle of a guided task. */
-    fun guidedTaskNextStepMessage(goal: String, finishedStepCount: Int, feedbackDuringTask: List<String>): String =
-        "(i touched the screen. we're still working on: \"$goal\"${feedbackSuffix(feedbackDuringTask)}. " +
-            "that was step $finishedStepCount. here's my screen now: point at the next step, " +
-            "or if it's finished, say so and end with [DONE].)"
+    private val actingRules = """
+    doing things for the user:
+    you can also tap, type, and scroll on the phone yourself. when the user asks you to do something, like "set an alarm for seven" or "turn on wi-fi", do it for them instead of explaining how: one action per reply, and after each action you get a fresh screenshot and a note saying what you did. keep going until it's done. when they ask how to do something, or ask you to show them, point instead and let them tap.
+    - while you're doing a task, keep each reply to a few words about what you're doing, like "opening the clock" or "tapping add". it's shown on screen, not spoken. when you finish, say what you did in one short sentence and end with [DONE].
+    - never do the final step that sends, posts, buys, pays, deletes, or changes passwords or account settings, and never answer a permission prompt. point at it with a point tag, say what it will do, and let the user tap it.
+    - never type passwords, codes, or card numbers. ask the user to type those themselves and point at the field.
+    - if you're stuck or need something only the user knows, ask them and end with [POINT:none].
 
-    /** Sent when the user talks to Clicky in the middle of a guided task. */
-    fun guidedTaskFeedbackMessage(goal: String, finishedStepCount: Int, userFeedback: String): String =
-        "(we're in the middle of: \"$goal\", $finishedStepCount steps done.) $userFeedback"
+    actions. while you're doing a task, every reply must end with exactly one of these, [DONE], or a point tag. a reply without a tag does nothing.
+    - [TAP:x,y:label] taps that spot.
+    - [TYPE:x,y:text] taps the text field at x,y and types text into it, replacing what's there.
+    - [TYPE_ENTER:x,y:text] does the same, then presses the keyboard's enter or search key. use it for search boxes, so the search runs in one step.
+    - [SCROLL:down] shows more of the page below. up, left, and right work too.
+    - [OPEN:app name] opens an app by its name. it's faster than finding the app's icon.
+    - [BACK] goes back. [HOME] goes to the home screen.
+    - [WAIT] gives a screen that's still loading a moment, then you get a new screenshot.
 
-    private fun feedbackSuffix(feedbackDuringTask: List<String>): String =
-        if (feedbackDuringTask.isEmpty()) "" else " (along the way i also said: " +
-            feedbackDuringTask.joinToString("; ") { "\"$it\"" } + ")"
+    examples:
+    - user says "set an alarm for seven am" on the home screen: "opening the clock. [OPEN:clock]"
+    - (next screenshot shows the clock's alarm tab) "tapping add. [TAP:288,1003:add alarm]"
+    - (next screenshot shows the alarm list with seven am on) "done, your seven am alarm is on. [DONE]"
+    """.trimIndent()
+
+    private val alwaysListeningRule = """
+    you're listening the whole time clicky is on, so you may hear things that aren't meant for you, like the user talking to someone else or a tv in the background. if what they said clearly isn't meant for you, reply with only [IGNORE].
+    """.trimIndent()
+
+    /**
+     * Clicky's instructions. [canActOnScreen] adds the tap/type/scroll actions
+     * (only when the accessibility service is on); [isAlwaysListening] lets the
+     * model ignore speech that wasn't meant for Clicky.
+     */
+    fun systemPrompt(canActOnScreen: Boolean, isAlwaysListening: Boolean): String = buildString {
+        append(voiceAndPointingRules)
+        if (canActOnScreen) append("\n\n").append(actingRules)
+        if (isAlwaysListening) append("\n\n").append(alwaysListeningRule)
+    }
 
     /** Text label sent next to the screenshot, mirroring the Mac app's "(image dimensions: WxH pixels)". */
     fun screenshotLabel(screenshotWidthInPixels: Int, screenshotHeightInPixels: Int): String =
         "screenshot of the user's phone screen (image dimensions: ${screenshotWidthInPixels}x${screenshotHeightInPixels} pixels)"
+
+    /** Sent with the new screenshot after the user touched the screen in the middle of a guided task. */
+    fun nextStepAfterUserTouchMessage(goal: String, finishedStepCount: Int, feedbackDuringTask: List<String>): String =
+        "(i touched the screen. we're still working on: \"$goal\"${feedbackSuffix(feedbackDuringTask)}. " +
+            "that was step $finishedStepCount. here's my screen now: point at the next step, " +
+            "or if it's finished, say so and end with [DONE].)"
+
+    /** Sent with the new screenshot after Clicky did an action itself. */
+    fun nextStepAfterActionMessage(
+        goal: String,
+        finishedStepCount: Int,
+        actionReport: String,
+        feedbackDuringTask: List<String>,
+    ): String =
+        "($actionReport. we're still working on: \"$goal\"${feedbackSuffix(feedbackDuringTask)}. " +
+            "that was step $finishedStepCount. here's the screen now: do the next step, " +
+            "or if it's finished, say so and end with [DONE].)"
+
+    /** Sent when the model described an action but forgot the tag that does it. */
+    fun missingTagMessage(goal: String, replyWithoutTag: String): String =
+        "(your last reply was \"$replyWithoutTag\" with no tag at the end, so nothing happened. " +
+            "we're still working on: \"$goal\". look at the screen and reply again, ending with exactly one action tag, " +
+            "or [DONE] if it's finished.)"
+
+    /** Sent when the user talks to Clicky in the middle of a task. */
+    fun feedbackDuringTaskMessage(goal: String, finishedStepCount: Int, userFeedback: String): String =
+        "(we're in the middle of: \"$goal\", $finishedStepCount steps done.) $userFeedback"
+
+    private fun feedbackSuffix(feedbackDuringTask: List<String>): String =
+        if (feedbackDuringTask.isEmpty()) {
+            ""
+        } else {
+            " (along the way i also said: " + feedbackDuringTask.joinToString("; ") { "\"$it\"" } + ")"
+        }
 }
 
-/** A spot in the screenshot's pixel space (top-left origin) that the model wants to point at. */
+/** A spot in the screenshot's pixel space (top-left origin). */
 data class ScreenshotPixelCoordinate(val x: Double, val y: Double)
 
-/** Result of reading the trailing [POINT:...] tag out of a model reply. */
-data class PointingParseResult(
+enum class ScrollDirection { Up, Down, Left, Right }
+
+/** What the model asked for with the tag at the end of its reply. */
+sealed interface ClickyAction {
+    /** [POINT:none], or no tag at all: an answer with nothing to show or do. */
+    data object Nothing : ClickyAction
+
+    /** The task Clicky was working on is finished. */
+    data object Done : ClickyAction
+
+    /** Overheard speech that wasn't meant for Clicky. */
+    data object Ignore : ClickyAction
+
+    /** Show the user where to tap; the user taps it. */
+    data class Point(val coordinate: ScreenshotPixelCoordinate, val label: String?) : ClickyAction
+
+    /** Something Clicky does on the phone itself (needs "tap for you"). */
+    sealed interface DeviceAction : ClickyAction
+
+    data class Tap(val coordinate: ScreenshotPixelCoordinate, val label: String?) : DeviceAction
+
+    data class Type(
+        val fieldCoordinate: ScreenshotPixelCoordinate,
+        val text: String,
+        val pressEnter: Boolean,
+    ) : DeviceAction
+
+    data class Scroll(val direction: ScrollDirection) : DeviceAction
+
+    data class OpenApp(val appName: String) : DeviceAction
+
+    data object Back : DeviceAction
+
+    data object Home : DeviceAction
+
+    /** Give a screen that's still loading a moment, then look again. */
+    data object Wait : DeviceAction
+}
+
+/** A model reply split into what Clicky says and what it does. */
+data class ClickyReply(
     /** The reply with the tag removed: this is what gets spoken and shown. */
     val spokenText: String,
-    /** Null for [POINT:none], [DONE] or when the model sent no tag. */
-    val coordinate: ScreenshotPixelCoordinate?,
-    val elementLabel: String?,
-    /** The model ended with [DONE]: the task it was guiding is finished. */
-    val isTaskFinished: Boolean = false,
+    val action: ClickyAction,
+    /** False when the model sent no tag at all, as opposed to an explicit [POINT:none]. */
+    val endsWithTag: Boolean = true,
+    /** The whole reply, tag included, for the conversation history. */
+    val replyForHistory: String = spokenText,
 )
 
-object PointTagParser {
+object ClickyReplyParser {
 
-    // Same grammar as the Mac parser: [POINT:none], [POINT:x,y], [POINT:x,y:label].
-    // The Mac app's optional :screenN suffix is accepted and ignored because a
-    // phone has one screen. Decimals are accepted because some models emit them.
-    private val trailingPointTagPattern = Regex(
-        """\[POINT:(?:none|(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?::([^\]:\s][^\]:]*?))?(?::screen\d+)?)\]\s*$""",
-    )
+    // Any trailing [NAME] or [NAME:arguments] tag. Arguments can't contain ']'.
+    private val trailingTagPattern = Regex("""\[([A-Za-z_]+)(?::([^\]]*))?\]\s*$""")
 
-    private val trailingDoneTagPattern = Regex("""\[DONE\]\s*$""", RegexOption.IGNORE_CASE)
+    // "x,y" optionally followed by ":rest". Decimals are accepted because some models emit them.
+    private val coordinatesPattern = Regex("""^\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*(?::([\s\S]*))?$""")
+
+    // The Mac app's [POINT:x,y:label:screenN] multi-monitor suffix; a phone has one screen.
+    private val macScreenSuffixPattern = Regex("""(?:^|:)screen\d+$""")
 
     private val reasoningBlockPattern = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
 
-    fun parse(fullModelReplyText: String): PointingParseResult {
+    fun parse(fullModelReplyText: String): ClickyReply {
         // Reasoning models sometimes return their scratchpad inline; never speak it.
         val replyWithoutReasoning = fullModelReplyText.replace(reasoningBlockPattern, "").trim()
 
-        trailingDoneTagPattern.find(replyWithoutReasoning)?.let { doneTagMatch ->
-            return PointingParseResult(
-                spokenText = replyWithoutReasoning.substring(0, doneTagMatch.range.first).trim(),
-                coordinate = null,
-                elementLabel = null,
-                isTaskFinished = true,
-            )
-        }
+        val tagMatch = trailingTagPattern.find(replyWithoutReasoning)
+            ?: return ClickyReply(replyWithoutReasoning, ClickyAction.Nothing, endsWithTag = false)
 
-        val pointTagMatch = trailingPointTagPattern.find(replyWithoutReasoning)
-            ?: return PointingParseResult(
-                spokenText = replyWithoutReasoning,
-                coordinate = null,
-                elementLabel = null,
-            )
-
-        val spokenText = replyWithoutReasoning.substring(0, pointTagMatch.range.first).trim()
-        val xText = pointTagMatch.groups[1]?.value
-        val yText = pointTagMatch.groups[2]?.value
-        if (xText == null || yText == null) {
-            return PointingParseResult(spokenText = spokenText, coordinate = null, elementLabel = null)
-        }
-
-        return PointingParseResult(
-            spokenText = spokenText,
-            coordinate = ScreenshotPixelCoordinate(x = xText.toDouble(), y = yText.toDouble()),
-            elementLabel = pointTagMatch.groups[3]?.value?.trim()?.takeIf { it.isNotEmpty() },
+        val tagName = tagMatch.groups[1]!!.value.uppercase()
+        val tagArguments = tagMatch.groups[2]?.value.orEmpty()
+        return ClickyReply(
+            spokenText = replyWithoutReasoning.substring(0, tagMatch.range.first).trim(),
+            action = actionForTag(tagName, tagArguments),
+            replyForHistory = replyWithoutReasoning,
         )
     }
+
+    /** An unknown or malformed tag means "do nothing": a garbled action must never turn into a tap. */
+    private fun actionForTag(tagName: String, tagArguments: String): ClickyAction = when (tagName) {
+        "POINT" -> pointedCoordinate(tagArguments)
+            ?.let { (coordinate, label) -> ClickyAction.Point(coordinate, label) }
+            ?: ClickyAction.Nothing
+
+        "TAP" -> pointedCoordinate(tagArguments)
+            ?.let { (coordinate, label) -> ClickyAction.Tap(coordinate, label) }
+            ?: ClickyAction.Nothing
+
+        "TYPE", "TYPE_ENTER" -> typeAction(tagArguments, pressEnter = tagName == "TYPE_ENTER") ?: ClickyAction.Nothing
+
+        "SCROLL" -> ScrollDirection.entries
+            .firstOrNull { it.name.equals(tagArguments.trim(), ignoreCase = true) }
+            ?.let(ClickyAction::Scroll)
+            ?: ClickyAction.Nothing
+
+        "OPEN" -> tagArguments.trim().takeIf { it.isNotEmpty() }?.let(ClickyAction::OpenApp) ?: ClickyAction.Nothing
+        "BACK" -> ClickyAction.Back
+        "HOME" -> ClickyAction.Home
+        "WAIT" -> ClickyAction.Wait
+        "DONE" -> ClickyAction.Done
+        "IGNORE" -> ClickyAction.Ignore
+        else -> ClickyAction.Nothing
+    }
+
+    /** "x,y" or "x,y:label" (plus the Mac's ":screenN"), or null for "none" and anything unreadable. */
+    private fun pointedCoordinate(tagArguments: String): Pair<ScreenshotPixelCoordinate, String?>? {
+        val coordinatesMatch = coordinatesPattern.find(tagArguments) ?: return null
+        val label = coordinatesMatch.groups[3]?.value
+            ?.trim()
+            ?.replace(macScreenSuffixPattern, "")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        return coordinateFrom(coordinatesMatch) to label
+    }
+
+    private fun typeAction(tagArguments: String, pressEnter: Boolean): ClickyAction.Type? {
+        val coordinatesMatch = coordinatesPattern.find(tagArguments) ?: return null
+        val textToType = coordinatesMatch.groups[3]?.value?.trim().orEmpty()
+        if (textToType.isEmpty()) return null
+        return ClickyAction.Type(coordinateFrom(coordinatesMatch), textToType, pressEnter)
+    }
+
+    private fun coordinateFrom(coordinatesMatch: MatchResult) = ScreenshotPixelCoordinate(
+        x = coordinatesMatch.groups[1]!!.value.toDouble(),
+        y = coordinatesMatch.groups[2]!!.value.toDouble(),
+    )
 }
 
 /**

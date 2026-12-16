@@ -18,6 +18,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.graphics.toColorInt
 
 /**
  * A small "ask clicky" box over the current app, for when talking out loud
@@ -38,15 +39,15 @@ class TypeQuestionPanel(
         if (panelRootView != null) return
 
         val questionEditText = EditText(context).apply {
-            hint = "ask clicky about this screen…"
-            setHintTextColor(Color.parseColor("#8A8A8E"))
-            setTextColor(Color.parseColor("#111111"))
+            setHint(R.string.type_panel_hint)
+            setHintTextColor("#8A8A8E".toColorInt())
+            setTextColor(ClickyColors.PRIMARY_TEXT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             background = null
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             imeOptions = EditorInfo.IME_ACTION_SEND
             isSingleLine = true
-            setPadding(dp(16), dp(12), dp(8), dp(12))
+            setPadding(context.dp(16), context.dp(12), context.dp(8), context.dp(12))
         }
 
         // Android fires the "send" action for both the key press and its release,
@@ -71,17 +72,17 @@ class TypeQuestionPanel(
         }
 
         val askPillButton = TextView(context).apply {
-            text = "ask"
-            setTextColor(Color.parseColor("#0A0A0A"))
+            setText(R.string.type_panel_ask)
+            setTextColor(ClickyColors.PRIMARY_TEXT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             gravity = Gravity.CENTER
-            setPadding(dp(18), dp(8), dp(18), dp(8))
+            setPadding(context.dp(18), context.dp(8), context.dp(18), context.dp(8))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#C4E1FF"), Color.parseColor("#7DB8FF"), Color.parseColor("#4E9AF5")),
+                intArrayOf(ClickyColors.PILL_TOP_BLUE, ClickyColors.PILL_MIDDLE_BLUE, ClickyColors.PILL_BOTTOM_BLUE),
             ).apply {
-                cornerRadius = dp(24).toFloat()
-                setStroke(dp(1), Color.parseColor("#3A4F7A"))
+                cornerRadius = context.dp(24).toFloat()
+                setStroke(context.dp(1), ClickyColors.PILL_BORDER)
             }
             setOnClickListener { submitTypedQuestion() }
         }
@@ -89,13 +90,13 @@ class TypeQuestionPanel(
         val panelCard = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(4), dp(8), dp(4))
+            setPadding(context.dp(4), context.dp(4), context.dp(8), context.dp(4))
             background = GradientDrawable().apply {
                 setColor(Color.WHITE)
-                cornerRadius = dp(28).toFloat()
-                setStroke(dp(1), Color.parseColor("#DADADF"))
+                cornerRadius = context.dp(28).toFloat()
+                setStroke(context.dp(1), "#DADADF".toColorInt())
             }
-            elevation = dp(10).toFloat()
+            elevation = context.dp(10).toFloat()
             addView(questionEditText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(askPillButton)
         }
@@ -109,7 +110,7 @@ class TypeQuestionPanel(
                 return super.dispatchKeyEvent(keyEvent)
             }
         }.apply {
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(context.dp(12), context.dp(12), context.dp(12), context.dp(12))
             addView(panelCard)
             // Tapping anywhere else on the phone closes the box.
             setOnTouchListener { _, motionEvent ->
@@ -145,7 +146,4 @@ class TypeQuestionPanel(
             .hideSoftInputFromWindow(currentPanelRootView.windowToken, 0)
         windowManager.removeView(currentPanelRootView)
     }
-
-    private fun dp(value: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), context.resources.displayMetrics).toInt()
 }

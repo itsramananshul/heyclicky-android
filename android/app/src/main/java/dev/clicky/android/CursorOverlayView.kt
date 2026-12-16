@@ -13,10 +13,13 @@ import android.graphics.RectF
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import androidx.core.graphics.withScale
+import androidx.core.graphics.withTranslation
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -29,14 +32,13 @@ import kotlin.math.sqrt
  * flies out of the bubble and points at something in another app, plus the
  * label next to it and a caption of what Clicky is saying.
  *
- * This is the phone version of the Mac app's BlueCursorView
- * (OverlayWindow.swift): same triangle, same #3380FF glow, same curved
- * flight that grows mid-air and turns to face where it is going.
- * Every position passed in is in real screen pixels.
+ * Ported from the Mac app's BlueCursorView: the same curved flight that
+ * grows mid-air and turns to face where it is going. Every position passed
+ * in is in real screen pixels.
  */
 class CursorOverlayView(context: Context) : View(context) {
 
-    private val cursorBlue = Color.parseColor("#3380FF")
+    private val cursorBlue = ClickyColors.CURSOR_BLUE
     private val triangleSideLength = dp(22f)
     private val triangleHeight = triangleSideLength * sqrt(3f) / 2f
     private val restingTriangleRotationDegrees = -35f
@@ -81,7 +83,9 @@ class CursorOverlayView(context: Context) : View(context) {
     private val cursorTipScreenPosition = PointF()
     private var cursorRotationDegrees = restingTriangleRotationDegrees
     private var cursorFlightScale = 1f
-    private var cursorFlightAnimator: ValueAnimator? = null
+    /** The flight, then the little settle on landing. Starting a new flight cancels either. */
+    private var cursorMotionAnimator: ValueAnimator? = null
+    private var isFlyingHome = false
 
     private var targetRingProgress = 0f
     private var targetRingAnimator: ValueAnimator? = null
@@ -89,6 +93,7 @@ class CursorOverlayView(context: Context) : View(context) {
     private var pointingLabelText: String? = null
     private var pointingLabelScale = 0f
 
+    private var captionText: String? = null
     private var captionStaticLayout: StaticLayout? = null
     private var captionAlpha = 0f
     private var captionPrefersTopOfScreen = false
@@ -97,18 +102,37 @@ class CursorOverlayView(context: Context) : View(context) {
     private val viewLocationOnScreen = IntArray(2)
 
     val isPointing: Boolean
-        get() = isCursorOutOfBubble
+        get() = isCursorOutOfBubble && !isFlyingHome
 
-    /** Flies the triangle from the bubble to [targetScreenPoint] and shows [elementLabel] when it lands. */
-    fun flyCursorToTarget(bubbleCenterScreenPoint: PointF, targetScreenPoint: PointF, elementLabel: String?) {
+    /**
+     * Flies the triangle to [targetScreenPoint] (from the bubble, or from
+     * wherever it is already pointing) and shows [elementLabel] when it lands.
+     * [isQuick] is for when Clicky is about to tap the target itself.
+     */
+    fun flyCursorToTarget(
+        bubbleCenterScreenPoint: PointF,
+        targetScreenPoint: PointF,
+        elementLabel: String?,
+        isQuick: Boolean = false,
+        onLanded: () -> Unit = {},
+    ) {
+        val flightStartScreenPoint = if (isCursorOutOfBubble) {
+            PointF(cursorTipScreenPosition.x, cursorTipScreenPosition.y)
+        } else {
+            bubbleCenterScreenPoint
+        }
         isCursorOutOfBubble = true
+        isFlyingHome = false
         pointingLabelText = elementLabel ?: NAVIGATION_POINTER_PHRASES.random()
         pointingLabelScale = 0f
+        targetRingAnimator?.cancel()
+        targetRingProgress = 0f
         // Keep the caption out of the way of whatever Clicky is pointing at.
         captionPrefersTopOfScreen = targetScreenPoint.y > height / 2f
-        animateCursorAlongArc(bubbleCenterScreenPoint, targetScreenPoint) {
+        animateCursorAlongArc(flightStartScreenPoint, targetScreenPoint, isQuick) {
             settleRotationAndPopLabel()
             startTargetRingPulse()
+            onLanded()
         }
     }
 
@@ -118,25 +142,21 @@ class CursorOverlayView(context: Context) : View(context) {
             onLanded()
             return
         }
+        isFlyingHome = true
         pointingLabelText = null
         targetRingAnimator?.cancel()
         targetRingProgress = 0f
         animateCursorAlongArc(PointF(cursorTipScreenPosition.x, cursorTipScreenPosition.y), bubbleCenterScreenPoint) {
             isCursorOutOfBubble = false
+            isFlyingHome = false
             invalidate()
             onLanded()
         }
     }
 
     fun showCaption(captionText: String) {
-        val captionMaximumWidth = min(width - dp(40f), dp(380f)).toInt().coerceAtLeast(1)
-        captionStaticLayout = StaticLayout.Builder
-            .obtain(captionText, 0, captionText.length, captionTextPaint, captionMaximumWidth)
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(dp(2f), 1f)
-            .setMaxLines(8)
-            .setEllipsize(android.text.TextUtils.TruncateAt.END)
-            .build()
+        this.captionText = captionText
+        captionStaticLayout = buildCaptionLayout(captionText)
         if (!isCursorOutOfBubble) captionPrefersTopOfScreen = false
         animateCaptionAlpha(1f)
     }
@@ -145,8 +165,32 @@ class CursorOverlayView(context: Context) : View(context) {
         animateCaptionAlpha(0f)
     }
 
-    private fun animateCursorAlongArc(startScreenPoint: PointF, endScreenPoint: PointF, onArrived: () -> Unit) {
-        cursorFlightAnimator?.cancel()
+    // The greeting can arrive before the overlay is laid out, so the caption
+    // is wrapped again once the view knows its real width.
+    override fun onSizeChanged(newWidth: Int, newHeight: Int, oldWidth: Int, oldHeight: Int) {
+        super.onSizeChanged(newWidth, newHeight, oldWidth, oldHeight)
+        captionStaticLayout = captionText?.let(::buildCaptionLayout)
+    }
+
+    private fun buildCaptionLayout(captionText: String): StaticLayout? {
+        if (width == 0) return null
+        val captionMaximumWidth = min(width - dp(40f), dp(380f)).toInt()
+        return StaticLayout.Builder
+            .obtain(captionText, 0, captionText.length, captionTextPaint, captionMaximumWidth)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setLineSpacing(dp(2f), 1f)
+            .setMaxLines(8)
+            .setEllipsize(TextUtils.TruncateAt.END)
+            .build()
+    }
+
+    private fun animateCursorAlongArc(
+        startScreenPoint: PointF,
+        endScreenPoint: PointF,
+        isQuick: Boolean = false,
+        onArrived: () -> Unit,
+    ) {
+        cursorMotionAnimator?.cancel()
         val flightDistance = hypot(endScreenPoint.x - startScreenPoint.x, endScreenPoint.y - startScreenPoint.y)
         // Bow the path sideways by a quarter of its length so it swoops like the Mac buddy.
         val midpointX = (startScreenPoint.x + endScreenPoint.x) / 2f
@@ -157,8 +201,12 @@ class CursorOverlayView(context: Context) : View(context) {
         val controlPoint = PointF(midpointX + perpendicularX * arcBow, midpointY + perpendicularY * arcBow)
 
         cursorTipScreenPosition.set(startScreenPoint)
-        cursorFlightAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = (380 + flightDistance * 0.35f).toLong().coerceIn(420, 950)
+        cursorMotionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = if (isQuick) {
+                (200 + flightDistance * 0.15f).toLong().coerceIn(220, 420)
+            } else {
+                (380 + flightDistance * 0.35f).toLong().coerceIn(420, 950)
+            }
             interpolator = AccelerateDecelerateInterpolator()
             addUpdateListener { animator ->
                 val progress = animator.animatedValue as Float
@@ -195,7 +243,7 @@ class CursorOverlayView(context: Context) : View(context) {
 
     private fun settleRotationAndPopLabel() {
         val rotationAtLanding = cursorRotationDegrees
-        ValueAnimator.ofFloat(0f, 1f).apply {
+        cursorMotionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 320
             interpolator = OvershootInterpolator(1.6f)
             addUpdateListener { animator ->
@@ -235,7 +283,7 @@ class CursorOverlayView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
-        cursorFlightAnimator?.cancel()
+        cursorMotionAnimator?.cancel()
         targetRingAnimator?.cancel()
         captionFadeAnimator?.cancel()
         super.onDetachedFromWindow()
@@ -245,15 +293,13 @@ class CursorOverlayView(context: Context) : View(context) {
         super.onDraw(canvas)
         // Positions arrive in screen pixels; shift by wherever this window really sits.
         getLocationOnScreen(viewLocationOnScreen)
-        canvas.save()
-        canvas.translate(-viewLocationOnScreen[0].toFloat(), -viewLocationOnScreen[1].toFloat())
-
         if (isCursorOutOfBubble) {
-            drawTargetRing(canvas)
-            drawCursorTriangle(canvas)
-            drawPointingLabel(canvas)
+            canvas.withTranslation(-viewLocationOnScreen[0].toFloat(), -viewLocationOnScreen[1].toFloat()) {
+                drawTargetRing(this)
+                drawCursorTriangle(this)
+                drawPointingLabel(this)
+            }
         }
-        canvas.restore()
 
         drawCaption(canvas)
     }
@@ -270,12 +316,11 @@ class CursorOverlayView(context: Context) : View(context) {
     }
 
     private fun drawCursorTriangle(canvas: Canvas) {
-        canvas.save()
-        canvas.translate(cursorTipScreenPosition.x, cursorTipScreenPosition.y)
-        canvas.rotate(cursorRotationDegrees)
-        canvas.scale(cursorFlightScale, cursorFlightScale)
-        canvas.drawPath(trianglePathWithTipAtOrigin, trianglePaint)
-        canvas.restore()
+        canvas.withTranslation(cursorTipScreenPosition.x, cursorTipScreenPosition.y) {
+            rotate(cursorRotationDegrees)
+            scale(cursorFlightScale, cursorFlightScale)
+            drawPath(trianglePathWithTipAtOrigin, trianglePaint)
+        }
     }
 
     private fun drawPointingLabel(canvas: Canvas) {
@@ -296,17 +341,16 @@ class CursorOverlayView(context: Context) : View(context) {
         if (labelLeft + labelWidth > screenRight - dp(8f)) labelLeft = cursorTipScreenPosition.x - dp(14f) - labelWidth
         if (labelTop + labelHeight > screenBottom - dp(8f)) labelTop = cursorTipScreenPosition.y - dp(22f) - labelHeight
 
-        canvas.save()
-        canvas.scale(pointingLabelScale, pointingLabelScale, labelLeft, labelTop)
         val labelRect = RectF(labelLeft, labelTop, labelLeft + labelWidth, labelTop + labelHeight)
-        canvas.drawRoundRect(labelRect, labelHeight / 2f, labelHeight / 2f, labelBackgroundPaint)
-        canvas.drawText(
-            labelText,
-            labelLeft + horizontalPadding,
-            labelTop + verticalPadding - labelTextPaint.ascent() * 0.92f,
-            labelTextPaint,
-        )
-        canvas.restore()
+        canvas.withScale(pointingLabelScale, pointingLabelScale, labelLeft, labelTop) {
+            drawRoundRect(labelRect, labelHeight / 2f, labelHeight / 2f, labelBackgroundPaint)
+            drawText(
+                labelText,
+                labelLeft + horizontalPadding,
+                labelTop + verticalPadding - labelTextPaint.ascent() * 0.92f,
+                labelTextPaint,
+            )
+        }
     }
 
     private fun drawCaption(canvas: Canvas) {
@@ -324,10 +368,9 @@ class CursorOverlayView(context: Context) : View(context) {
         captionTextPaint.alpha = alphaByte
         val captionRect = RectF(captionLeft, captionTop, captionLeft + captionCardWidth, captionTop + captionCardHeight)
         canvas.drawRoundRect(captionRect, dp(18f), dp(18f), captionBackgroundPaint)
-        canvas.save()
-        canvas.translate(captionLeft + captionPadding, captionTop + captionPadding)
-        captionLayout.draw(canvas)
-        canvas.restore()
+        canvas.withTranslation(captionLeft + captionPadding, captionTop + captionPadding) {
+            captionLayout.draw(this)
+        }
     }
 
     private fun shortestRotationDelta(fromDegrees: Float, toDegrees: Float): Float {
@@ -336,9 +379,6 @@ class CursorOverlayView(context: Context) : View(context) {
         if (rotationDelta < -180f) rotationDelta += 360f
         return rotationDelta
     }
-
-    private fun dp(value: Float): Float =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
 
     private fun sp(value: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, resources.displayMetrics)

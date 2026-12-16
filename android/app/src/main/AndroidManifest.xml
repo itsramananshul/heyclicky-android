@@ -4,7 +4,7 @@
 
     <!-- Draw the bubble and the blue cursor over other apps. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <!-- Push-to-talk voice input. -->
+    <!-- Voice input: always listening while Clicky is on, or hold-to-talk. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Talk to the AI endpoint the user configures. -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -24,13 +24,18 @@
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
+        <!-- Lets Clicky open an app by name when the AI asks for it. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
         android:allowBackup="false"
+        android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
-        android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
@@ -52,5 +57,19 @@
             android:name=".ClickyOverlayService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection|microphone" />
+
+        <!-- "Tap for you": lets Clicky do the steps itself. The user switches it on in Android's accessibility settings. -->
+        <service
+            android:name=".ClickyAccessibilityService"
+            android:exported="false"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
     </application>
 </manifest>

@@ -1,6 +1,6 @@
 package dev.clicky.android
 
-import android.animation.ValueAnimator
+import android.animation.TimeAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
@@ -8,11 +8,11 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
-import android.util.TypedValue
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import androidx.core.graphics.withTranslation
 import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -41,7 +41,7 @@ class BuddyBubbleView(
     private val onTouchOutsideBubble: () -> Unit,
 ) : View(context) {
 
-    private val cursorBlue = Color.parseColor("#3380FF")
+    private val cursorBlue = ClickyColors.CURSOR_BLUE
     private val bubbleRadius = dp(26f)
 
     private val bubbleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -82,6 +82,7 @@ class BuddyBubbleView(
     var buddyVoiceState: BuddyVoiceState = BuddyVoiceState.Idle
         set(value) {
             field = value
+            updateStateAnimator()
             invalidate()
         }
 
@@ -95,17 +96,18 @@ class BuddyBubbleView(
     /** Smoothed 0..1 microphone loudness. */
     private var displayedMicrophoneLevel = 0f
     private var animationClockSeconds = 0f
-    private val continuousAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 1000
-        repeatCount = ValueAnimator.INFINITE
-        addUpdateListener {
-            animationClockSeconds = (System.nanoTime() / 1_000_000_000.0 % 1000.0).toFloat()
-            if (buddyVoiceState == BuddyVoiceState.Listening || buddyVoiceState == BuddyVoiceState.Thinking ||
-                buddyVoiceState == BuddyVoiceState.Speaking
-            ) {
-                invalidate()
-            }
+    /** Drives the waveform, spinner and pulse. Runs only while one of them is on screen. */
+    private val stateAnimator = TimeAnimator().apply {
+        setTimeListener { _, totalTimeMillis, _ ->
+            animationClockSeconds = totalTimeMillis / 1000f
+            invalidate()
         }
+    }
+
+    private fun updateStateAnimator() {
+        val shouldAnimate = isAttachedToWindow && buddyVoiceState != BuddyVoiceState.Idle
+        if (shouldAnimate && !stateAnimator.isStarted) stateAnimator.start()
+        if (!shouldAnimate && stateAnimator.isStarted) stateAnimator.end()
     }
 
     fun updateMicrophoneLevel(microphoneLevel: Float) {
@@ -114,11 +116,11 @@ class BuddyBubbleView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        continuousAnimator.start()
+        updateStateAnimator()
     }
 
     override fun onDetachedFromWindow() {
-        continuousAnimator.cancel()
+        stateAnimator.end()
         removeCallbacks(holdToTalkRunnable)
         super.onDetachedFromWindow()
     }
@@ -219,11 +221,10 @@ class BuddyBubbleView(
     }
 
     private fun drawTriangle(canvas: Canvas, centerX: Float, centerY: Float) {
-        canvas.save()
-        canvas.translate(centerX, centerY)
-        canvas.rotate(-35f)
-        canvas.drawPath(triangleCenteredPath, blueFillPaint)
-        canvas.restore()
+        canvas.withTranslation(centerX, centerY) {
+            rotate(-35f)
+            drawPath(triangleCenteredPath, blueFillPaint)
+        }
     }
 
     private fun drawWaveform(canvas: Canvas, centerX: Float, centerY: Float) {
@@ -267,9 +268,6 @@ class BuddyBubbleView(
         canvas.drawCircle(centerX, centerY, bubbleRadius + dp(2f) + dp(6f) * pulseProgress, homeRingPaint)
         homeRingPaint.alpha = 90
     }
-
-    private fun dp(value: Float): Float =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
 
     private companion object {
         const val HOLD_TO_TALK_DELAY_MILLIS = 220L

@@ -13,10 +13,13 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import android.view.WindowManager
-import kotlinx.coroutines.delay
+import androidx.core.graphics.createBitmap
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /** One screenshot ready to send, plus what is needed to map points back onto the real screen. */
 class CapturedScreenFrame(
@@ -34,11 +37,10 @@ class CapturedScreenFrame(
  * Why it stays open: Android allows one VirtualDisplay per screen-sharing
  * consent, so the mirror is created once and reused for every question. Frames
  * that arrive in between are dropped immediately: nothing is kept, encoded or
- * sent unless the user is asking (the Mac app's "only sees your screen when you
- * press the hotkey" promise).
+ * sent unless the user is asking.
  */
 class ScreenCaptureSession(
-    context: Context,
+    private val context: Context,
     private val mediaProjection: MediaProjection,
     private val onScreenSharingStoppedBySystemOrUser: () -> Unit,
 ) {
@@ -93,9 +95,9 @@ class ScreenCaptureSession(
      * delivers frames when something on screen changes, so "no new frame for
      * [SCREEN_QUIET_MILLIS]" means the screen has settled. Animated content
      * never settles, so this gives up after [maximumWaitMillis] and uses the
-     * newest frame.
+     * newest frame, even one from before [notBeforeUptimeMillis].
      */
-    suspend fun captureFrame(notBeforeUptimeMillis: Long, maximumWaitMillis: Long = 1_200): CapturedScreenFrame {
+    suspend fun captureFrame(notBeforeUptimeMillis: Long, maximumWaitMillis: Long): CapturedScreenFrame {
         resizeMirrorIfScreenRotated()
 
         val waitDeadline = SystemClock.uptimeMillis() + maximumWaitMillis
@@ -109,23 +111,22 @@ class ScreenCaptureSession(
             delay(16)
         }
 
-        val screenshotBitmap = synchronized(newestFrameLock) {
-            val frameImage = newestFrameImage ?: throw IllegalStateException("No screen frame yet")
-            copyImageToBitmap(frameImage)
-        }
-
         val screenBounds = windowManager.maximumWindowMetrics.bounds
-        val jpegOutputStream = ByteArrayOutputStream()
-        screenshotBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegOutputStream)
-        val capturedScreenFrame = CapturedScreenFrame(
-            jpegBytes = jpegOutputStream.toByteArray(),
-            screenshotWidthInPixels = screenshotBitmap.width,
-            screenshotHeightInPixels = screenshotBitmap.height,
-            screenWidthInPixels = screenBounds.width(),
-            screenHeightInPixels = screenBounds.height(),
-        )
-        screenshotBitmap.recycle()
-        return capturedScreenFrame
+        return withContext(Dispatchers.Default) {
+            val screenshotBitmap = synchronized(newestFrameLock) {
+                val frameImage = newestFrameImage ?: throw IllegalStateException("No screen frame yet")
+                copyImageToBitmap(frameImage)
+            }
+            val jpegOutputStream = ByteArrayOutputStream()
+            screenshotBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegOutputStream)
+            CapturedScreenFrame(
+                jpegBytes = jpegOutputStream.toByteArray(),
+                screenshotWidthInPixels = screenshotBitmap.width,
+                screenshotHeightInPixels = screenshotBitmap.height,
+                screenWidthInPixels = screenBounds.width(),
+                screenHeightInPixels = screenBounds.height(),
+            ).also { screenshotBitmap.recycle() }
+        }
     }
 
     fun stop() {
@@ -180,7 +181,7 @@ class ScreenCaptureSession(
         mirroredScreenshotHeight = screenshotHeight
     }
 
-    /** Scales the screen down so its longest side is [SCREENSHOT_LONGEST_SIDE_PIXELS], like the Mac app's ~1280px captures. */
+    /** Scales the screen down so its longest side is [SCREENSHOT_LONGEST_SIDE_PIXELS]. */
     private fun screenshotSizeForCurrentScreen(): Pair<Int, Int> {
         val screenBounds = windowManager.maximumWindowMetrics.bounds
         val screenLongestSide = max(screenBounds.width(), screenBounds.height())
@@ -193,8 +194,8 @@ class ScreenCaptureSession(
 
     private fun screenshotDensityDpi(screenshotWidth: Int): Int {
         val screenBounds = windowManager.maximumWindowMetrics.bounds
-        val realDensityDpi = windowManager.currentWindowMetrics.density * 160f
-        return max(1, (realDensityDpi * screenshotWidth / screenBounds.width()).roundToInt())
+        val realDensityDpi = context.resources.configuration.densityDpi
+        return max(1, (realDensityDpi.toFloat() * screenshotWidth / screenBounds.width()).roundToInt())
     }
 
     /** RGBA rows can be padded past the image width; copy, then crop the padding off. */
@@ -202,7 +203,7 @@ class ScreenCaptureSession(
         val imagePlane = frameImage.planes[0]
         val pixelStride = imagePlane.pixelStride
         val rowPaddedWidth = imagePlane.rowStride / pixelStride
-        val paddedBitmap = Bitmap.createBitmap(rowPaddedWidth, frameImage.height, Bitmap.Config.ARGB_8888)
+        val paddedBitmap = createBitmap(rowPaddedWidth, frameImage.height)
         val planeBuffer = imagePlane.buffer
         planeBuffer.rewind()
         paddedBitmap.copyPixelsFromBuffer(planeBuffer)

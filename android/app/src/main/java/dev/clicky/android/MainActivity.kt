@@ -1,11 +1,13 @@
 package dev.clicky.android
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -40,15 +42,18 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -57,21 +62,22 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.compose.runtime.DisposableEffect
 
 /**
- * Setup screen: grant the three permissions, point Clicky at an AI, and turn
- * it on. Once on, Clicky lives in its floating bubble and this screen steps
- * out of the way.
+ * Setup screen: grant the permissions, point Clicky at an AI, and turn it on.
+ * Once on, Clicky lives in its floating bubble and this screen steps out of the way.
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -79,8 +85,8 @@ class MainActivity : ComponentActivity() {
         // The page is always light, so the status and navigation bar icons must always be dark,
         // even when the phone itself is in dark mode.
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            statusBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
         )
         setContent { ClickySetupScreen(onClickyStarted = { moveTaskToBack(true) }) }
     }
@@ -90,25 +96,27 @@ private object ClickyPalette {
     val pageBackground = Color(0xFFF4F4F4)
     val cardBackground = Color(0xFFE9E9EB)
     val cardBorder = Color(0xFFD4D4D8)
-    val primaryText = Color(0xFF0A0A0A)
+    val primaryText = Color(ClickyColors.PRIMARY_TEXT)
     val secondaryText = Color(0xFF7A7A7E)
-    val cursorBlue = Color(0xFF3380FF)
-    val pillTopBlue = Color(0xFFC4E1FF)
-    val pillMiddleBlue = Color(0xFF7DB8FF)
-    val pillBottomBlue = Color(0xFF4E9AF5)
-    val pillBorder = Color(0xFF3A4F7A)
+    val cursorBlue = Color(ClickyColors.CURSOR_BLUE)
+    val pillTopBlue = Color(ClickyColors.PILL_TOP_BLUE)
+    val pillMiddleBlue = Color(ClickyColors.PILL_MIDDLE_BLUE)
+    val pillBottomBlue = Color(ClickyColors.PILL_BOTTOM_BLUE)
+    val pillBorder = Color(ClickyColors.PILL_BORDER)
     val doneGreen = Color(0xFF2E9E5B)
 }
 
 @Composable
 private fun ClickySetupScreen(onClickyStarted: () -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
     val clickySettings = remember { ClickySettings(context) }
     val clickyIsRunning by ClickyOverlayService.isRunning.collectAsState()
 
     var canDrawOverApps by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var microphoneIsGranted by remember { mutableStateOf(isPermissionGranted(context, Manifest.permission.RECORD_AUDIO)) }
     var notificationsAreGranted by remember { mutableStateOf(notificationsGranted(context)) }
+    var canTapForUser by remember { mutableStateOf(ClickyAccessibilityService.isEnabledInSettings(context)) }
+    var isAlwaysListening by remember { mutableStateOf(clickySettings.isAlwaysListening) }
 
     // Permissions can change in system Settings while this screen is away; re-check on return.
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -118,6 +126,7 @@ private fun ClickySetupScreen(onClickyStarted: () -> Unit) {
                 canDrawOverApps = Settings.canDrawOverlays(context)
                 microphoneIsGranted = isPermissionGranted(context, Manifest.permission.RECORD_AUDIO)
                 notificationsAreGranted = notificationsGranted(context)
+                canTapForUser = ClickyAccessibilityService.isEnabledInSettings(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(resumeObserver)
@@ -129,21 +138,15 @@ private fun ClickySetupScreen(onClickyStarted: () -> Unit) {
     val aiApiKeyFieldState = rememberTextFieldState(savedAiEndpointSettings.apiKey)
     val aiModelNameFieldState = rememberTextFieldState(savedAiEndpointSettings.modelName)
 
-    fun saveAiSettings() {
-        clickySettings.saveAiEndpointSettings(
+    // Save as the user types, so Clicky (running in its own service) always reads the latest values.
+    LaunchedEffect(Unit) {
+        snapshotFlow {
             AiEndpointSettings(
                 chatCompletionsBaseUrl = aiBaseUrlFieldState.text.toString(),
                 apiKey = aiApiKeyFieldState.text.toString(),
                 modelName = aiModelNameFieldState.text.toString(),
-            ),
-        )
-    }
-
-    // Save as the user types, so Clicky (running in its own service) always reads the latest values.
-    LaunchedEffect(Unit) {
-        snapshotFlow {
-            listOf(aiBaseUrlFieldState.text, aiApiKeyFieldState.text, aiModelNameFieldState.text).map { it.toString() }
-        }.collect { saveAiSettings() }
+            )
+        }.collect(clickySettings::saveAiEndpointSettings)
     }
 
     val microphonePermissionLauncher = rememberLauncherForActivityResult(
@@ -156,7 +159,7 @@ private fun ClickySetupScreen(onClickyStarted: () -> Unit) {
         ActivityResultContracts.StartActivityForResult(),
     ) { consentResult ->
         val consentData = consentResult.data
-        if (consentResult.resultCode == android.app.Activity.RESULT_OK && consentData != null) {
+        if (consentResult.resultCode == Activity.RESULT_OK && consentData != null) {
             ClickyOverlayService.start(context, consentResult.resultCode, consentData)
             onClickyStarted()
         }
@@ -176,7 +179,7 @@ private fun ClickySetupScreen(onClickyStarted: () -> Unit) {
         Text("clicky", fontSize = 38.sp, fontWeight = FontWeight.Medium, color = ClickyPalette.primaryText)
         Text(
             "an ai buddy that lives on your phone. it sees your screen when you ask, talks back, " +
-                "and points at exactly what to tap.",
+                "points at exactly what to tap, and can tap it for you.",
             fontSize = 16.sp,
             lineHeight = 22.sp,
             color = ClickyPalette.secondaryText,
@@ -189,16 +192,28 @@ private fun ClickySetupScreen(onClickyStarted: () -> Unit) {
                 isDone = canDrawOverApps,
                 onAllow = {
                     context.startActivity(
-                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")),
+                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:${context.packageName}".toUri()),
                     )
                 },
             )
             DottedDivider()
             PermissionRow(
                 title = "hear you",
-                explanation = "only while you hold the bubble.",
+                explanation = "so you can talk to it. it only listens while clicky is on.",
                 isDone = microphoneIsGranted,
                 onAllow = { microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+            )
+            DottedDivider()
+            PermissionRow(
+                title = "tap for you",
+                explanation = "lets clicky tap, type and scroll when you ask it to do something. optional." +
+                    if (canTapForUser) {
+                        ""
+                    } else {
+                        " if android says it's restricted, open clicky's app info, tap ⋮ and allow restricted settings."
+                    },
+                isDone = canTapForUser,
+                onAllow = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
             )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 DottedDivider()
@@ -209,6 +224,19 @@ private fun ClickySetupScreen(onClickyStarted: () -> Unit) {
                     onAllow = { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
                 )
             }
+        }
+
+        SetupCard(title = "talking") {
+            ToggleRow(
+                title = "just talk",
+                explanation = "clicky listens the whole time it's on, so you never have to touch it. " +
+                    "turn off to talk only while you hold the bubble.",
+                isOn = isAlwaysListening,
+                onToggle = { turnedOn ->
+                    isAlwaysListening = turnedOn
+                    clickySettings.isAlwaysListening = turnedOn
+                },
+            )
         }
 
         SetupCard(title = "your ai") {
@@ -246,7 +274,6 @@ private fun ClickySetupScreen(onClickyStarted: () -> Unit) {
                     text = "start clicky",
                     isEnabled = everythingIsReady,
                     onClick = {
-                        saveAiSettings()
                         val mediaProjectionManager = context.getSystemService(MediaProjectionManager::class.java)
                         // Ask for the whole screen: Clicky has to see whichever app the user is in.
                         val consentIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -262,7 +289,9 @@ private fun ClickySetupScreen(onClickyStarted: () -> Unit) {
             }
         }
         Text(
-            if (clickyIsRunning) {
+            if (clickyIsRunning && isAlwaysListening && microphoneIsGranted) {
+                "clicky is on. talk to it any time, tap the bubble to type, drag it anywhere."
+            } else if (clickyIsRunning) {
                 "clicky is on. hold the bubble to talk, tap it to type, drag it anywhere."
             } else if (!everythingIsReady) {
                 "let clicky float over apps and hear you first."
@@ -273,7 +302,7 @@ private fun ClickySetupScreen(onClickyStarted: () -> Unit) {
             fontSize = 14.sp,
             lineHeight = 19.sp,
             color = ClickyPalette.secondaryText,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            textAlign = TextAlign.Center,
         )
     }
 }
@@ -307,6 +336,28 @@ private fun PermissionRow(title: String, explanation: String, isDone: Boolean, o
         } else {
             GlossyPillButton(text = "allow", isCompact = true, onClick = onAllow)
         }
+    }
+}
+
+@Composable
+private fun ToggleRow(title: String, explanation: String, isOn: Boolean, onToggle: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 17.sp, color = ClickyPalette.primaryText)
+            Text(explanation, fontSize = 14.sp, lineHeight = 19.sp, color = ClickyPalette.secondaryText)
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(
+            checked = isOn,
+            onCheckedChange = onToggle,
+            colors = SwitchDefaults.colors(
+                checkedTrackColor = ClickyPalette.cursorBlue,
+                checkedThumbColor = Color.White,
+                uncheckedTrackColor = ClickyPalette.cardBorder,
+                uncheckedThumbColor = Color.White,
+                uncheckedBorderColor = ClickyPalette.cardBorder,
+            ),
+        )
     }
 }
 
@@ -396,9 +447,9 @@ private fun GlossyPillButton(
     }
 }
 
-private fun isPermissionGranted(context: android.content.Context, permission: String): Boolean =
+private fun isPermissionGranted(context: Context, permission: String): Boolean =
     ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
-private fun notificationsGranted(context: android.content.Context): Boolean =
+private fun notificationsGranted(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
         isPermissionGranted(context, Manifest.permission.POST_NOTIFICATIONS)

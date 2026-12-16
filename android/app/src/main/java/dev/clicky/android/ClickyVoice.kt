@@ -9,25 +9,32 @@ import android.util.Log
 import java.util.Locale
 
 /**
- * Speaks Clicky's replies with the phone's built-in text-to-speech engine
- * (the on-device stand-in for the Mac app's ElevenLabs voice).
+ * Speaks Clicky's replies with the phone's built-in text-to-speech engine.
+ * Every reply's finish callback runs exactly once, on the main thread, even
+ * when the engine fails or the reply is cut off.
  */
 class ClickyVoice(context: Context) {
 
+    private enum class EngineState { Starting, Ready, Failed }
+
     private val mainThreadHandler = Handler(Looper.getMainLooper())
-    private var isEngineReady = false
-    private var pendingReplyBeforeEngineReady: Pair<String, () -> Unit>? = null
+    private var engineState = EngineState.Starting
+    private var replyWaitingForEngine: Pair<String, () -> Unit>? = null
     private var onCurrentReplyFinished: (() -> Unit)? = null
     private var currentReplyUtteranceId: String? = null
     private var utteranceCounter = 0
 
     private val textToSpeech: TextToSpeech = TextToSpeech(context.applicationContext) { initializationStatus ->
-        isEngineReady = initializationStatus == TextToSpeech.SUCCESS
-        if (!isEngineReady) Log.w(LOG_TAG, "Text-to-speech engine failed to start ($initializationStatus)")
-        if (isEngineReady) textToSpeech.language = Locale.getDefault()
-        pendingReplyBeforeEngineReady?.let { (pendingReplyText, pendingOnFinished) ->
-            pendingReplyBeforeEngineReady = null
-            speak(pendingReplyText, pendingOnFinished)
+        if (initializationStatus == TextToSpeech.SUCCESS) {
+            engineState = EngineState.Ready
+            textToSpeech.language = Locale.getDefault()
+        } else {
+            engineState = EngineState.Failed
+            Log.w(LOG_TAG, "Text-to-speech engine failed to start ($initializationStatus)")
+        }
+        replyWaitingForEngine?.let { (waitingReplyText, waitingOnFinished) ->
+            replyWaitingForEngine = null
+            speak(waitingReplyText, waitingOnFinished)
         }
     }
 
@@ -35,41 +42,49 @@ class ClickyVoice(context: Context) {
         textToSpeech.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) = Unit
             override fun onDone(utteranceId: String?) = finishReplyOnMainThread(utteranceId)
-            @Deprecated("Required override on older APIs")
+            @Deprecated("Abstract in UtteranceProgressListener; the two-argument onError is the one Android calls now.")
             override fun onError(utteranceId: String?) = finishReplyOnMainThread(utteranceId)
             override fun onError(utteranceId: String?, errorCode: Int) = finishReplyOnMainThread(utteranceId)
             override fun onStop(utteranceId: String?, interrupted: Boolean) = finishReplyOnMainThread(utteranceId)
         })
     }
 
-    val isSpeaking: Boolean
-        get() = onCurrentReplyFinished != null
-
-    /** Speaks [replyText], replacing anything already being said. [onFinished] runs on the main thread. */
+    /**
+     * Speaks [replyText], replacing anything already being said. Without a
+     * working engine the reply is skipped (it is still shown as a caption).
+     */
     fun speak(replyText: String, onFinished: () -> Unit) {
-        if (!isEngineReady) {
-            pendingReplyBeforeEngineReady = replyText to onFinished
-            return
+        when (engineState) {
+            EngineState.Starting -> {
+                replyWaitingForEngine?.second?.invoke()
+                replyWaitingForEngine = replyText to onFinished
+            }
+            EngineState.Failed -> mainThreadHandler.post(onFinished)
+            EngineState.Ready -> {
+                utteranceCounter += 1
+                val replyUtteranceId = "clicky-reply-$utteranceCounter"
+                onCurrentReplyFinished = onFinished
+                currentReplyUtteranceId = replyUtteranceId
+                val speakResult = textToSpeech.speak(replyText, TextToSpeech.QUEUE_FLUSH, null, replyUtteranceId)
+                if (speakResult != TextToSpeech.SUCCESS) finishReplyOnMainThread(replyUtteranceId)
+            }
         }
-        utteranceCounter += 1
-        val replyUtteranceId = "clicky-reply-$utteranceCounter"
-        onCurrentReplyFinished = onFinished
-        currentReplyUtteranceId = replyUtteranceId
-        val speakResult = textToSpeech.speak(replyText, TextToSpeech.QUEUE_FLUSH, null, replyUtteranceId)
-        if (speakResult != TextToSpeech.SUCCESS) finishReplyOnMainThread(replyUtteranceId)
     }
 
     fun stopSpeaking() {
-        pendingReplyBeforeEngineReady = null
+        val waitingReplyCallback = replyWaitingForEngine?.second
+        replyWaitingForEngine = null
         // Clear first so the engine's own onStop event for this reply is ignored.
         val stoppedReplyCallback = onCurrentReplyFinished
         onCurrentReplyFinished = null
         currentReplyUtteranceId = null
         textToSpeech.stop()
+        waitingReplyCallback?.invoke()
         stoppedReplyCallback?.invoke()
     }
 
     fun shutdown() {
+        replyWaitingForEngine = null
         onCurrentReplyFinished = null
         textToSpeech.stop()
         textToSpeech.shutdown()

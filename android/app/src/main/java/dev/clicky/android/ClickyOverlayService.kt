@@ -14,18 +14,22 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.graphics.PointF
+import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
-import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,17 +41,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Clicky's brain while it is switched on. It is the Android counterpart of
  * the Mac app's CompanionManager: it owns the bubble, the cursor overlay,
  * screen sharing, voice in and out, and the conversation, and runs the
- * hold-to-talk -> screenshot -> AI -> point + speak loop.
+ * listen -> screenshot -> AI -> point or act + speak loop.
  *
- * When pointing starts a task that takes several taps, Clicky doesn't stop
- * after the first one: each time the user touches the screen it looks again
- * and points at the next step, until the AI says the task is [DONE], the
- * user taps the bubble to stop, or nobody touches the phone for a while.
+ * Everything the user asks starts a task, and a task doesn't stop after one
+ * step. When the AI points, Clicky waits for the user to tap, then looks
+ * again. When the AI asks for an action and "tap for you" is on, Clicky does
+ * it and looks again straight away. The task ends when the AI says [DONE] or
+ * has nothing more to show, when the user taps the bubble or says "stop",
+ * when the user grabs the phone while Clicky is acting, or when a guided task
+ * sits untouched for a while.
  *
  * It runs as a foreground service because Android only allows screen sharing
  * and background microphone use from one, with a visible notification.
@@ -55,11 +64,14 @@ import kotlinx.coroutines.launch
 class ClickyOverlayService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /** A display-bound context for the overlay windows: a Service's own context isn't a visual one. */
+    private lateinit var overlayContext: Context
     private lateinit var windowManager: WindowManager
     private lateinit var clickySettings: ClickySettings
     private lateinit var clickyVoice: ClickyVoice
-    private lateinit var pushToTalkListener: PushToTalkListener
+    private lateinit var voiceInput: VoiceInput
     private lateinit var typeQuestionPanel: TypeQuestionPanel
+    private lateinit var appLauncher: AppLauncher
     private val visionChatClient = VisionChatClient()
 
     private var screenCaptureSession: ScreenCaptureSession? = null
@@ -68,14 +80,15 @@ class ClickyOverlayService : Service() {
     private var buddyBubbleView: BuddyBubbleView? = null
     private var buddyBubbleLayoutParams: WindowManager.LayoutParams? = null
     private var bubbleSnapAnimator: ValueAnimator? = null
+    private var stopObservingAlwaysListening: (() -> Unit)? = null
 
-    private var currentAnswerJob: Job? = null
+    private var currentStepsJob: Job? = null
     private var pendingCaptionHideJob: Job? = null
-    private var pendingCursorReturnJob: Job? = null
+    private var taskIdleTimeoutJob: Job? = null
     private val conversationHistory = ArrayDeque<ConversationExchange>()
-    private var activeGuidedTask: GuidedTask? = null
-    private var guidedTaskIdleTimeoutJob: Job? = null
-    private var isShuttingDown = false
+    private var activeTask: ClickyTask? = null
+    /** Touches Clicky itself injects also reach the bubble as "outside" touches; this filters them out. */
+    private var ignoreOutsideTouchesUntilUptimeMillis = 0L
 
     private var buddyVoiceState: BuddyVoiceState = BuddyVoiceState.Idle
         set(value) {
@@ -87,38 +100,37 @@ class ClickyOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        windowManager = getSystemService(WindowManager::class.java)
+        val defaultDisplay = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        overlayContext = createDisplayContext(defaultDisplay)
+            .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+        windowManager = overlayContext.getSystemService(WindowManager::class.java)
         clickySettings = ClickySettings(this)
         clickyVoice = ClickyVoice(this)
-        pushToTalkListener = PushToTalkListener(this) { microphoneLevel ->
-            buddyBubbleView?.updateMicrophoneLevel(microphoneLevel)
-        }
-        typeQuestionPanel = TypeQuestionPanel(this, windowManager)
+        voiceInput = VoiceInput(
+            context = this,
+            onMicrophoneLevelChanged = { microphoneLevel -> buddyBubbleView?.updateMicrophoneLevel(microphoneLevel) },
+            onPartialTranscript = ::handlePartialTranscript,
+            onUtteranceHeard = ::handleUtteranceHeard,
+        )
+        typeQuestionPanel = TypeQuestionPanel(overlayContext, windowManager)
+        appLauncher = AppLauncher(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopSelf()
-                return START_NOT_STICKY
-            }
-
-            ACTION_START -> startClicky(intent)
-            else -> stopSelf()
-        }
+        if (intent?.action == ACTION_START) startClicky(intent) else stopSelf()
         return START_NOT_STICKY
     }
 
     private fun startClicky(startIntent: Intent) {
         val projectionResultCode = startIntent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, 0)
+        // Android requires this first: before stopping again, and before using the screen-sharing token.
+        startForegroundWithNotification()
+
         val projectionResultData = IntentCompat.getParcelableExtra(startIntent, EXTRA_PROJECTION_RESULT_DATA, Intent::class.java)
         if (projectionResultData == null) {
             stopSelf()
             return
         }
-
-        // Android requires the service to be in the foreground before it may use the screen-sharing token.
-        startForegroundWithNotification()
 
         // A second start (user tapped start again) replaces the previous screen-sharing session.
         screenCaptureSession?.stop()
@@ -130,24 +142,42 @@ class ClickyOverlayService : Service() {
             stopSelf()
             return
         }
-        screenCaptureSession = ScreenCaptureSession(this, mediaProjection) {
+        screenCaptureSession = ScreenCaptureSession(overlayContext, mediaProjection) {
             // The user stopped sharing from the status bar, or the system ended it: Clicky can't see, so turn off.
-            serviceScope.launch { if (!isShuttingDown) stopSelf() }
+            serviceScope.launch { stopSelf() }
         }.also { it.start() }
 
         if (buddyBubbleView == null) addOverlayWindows()
         mutableIsRunning.value = true
 
-        // The Mac buddy greets with "hey! i'm clicky" the first time it shows up.
-        showCaptionForAWhile("hey! i'm clicky. hold me to talk, or tap me to type.", visibleMillis = 4_000)
+        voiceInput.setAlwaysListening(shouldAlwaysListen())
+        if (stopObservingAlwaysListening == null) {
+            stopObservingAlwaysListening = clickySettings.observeAlwaysListening {
+                voiceInput.setAlwaysListening(shouldAlwaysListen())
+            }
+        }
+
+        // Greets like the Mac buddy, and says how to talk to it.
+        val greeting = if (shouldAlwaysListen()) {
+            "hey! i'm clicky. just talk to me, or tap me to type."
+        } else {
+            "hey! i'm clicky. hold me to talk, or tap me to type."
+        }
+        showCaptionForAWhile(greeting, visibleMillis = 4_000)
     }
+
+    private fun shouldAlwaysListen(): Boolean =
+        clickySettings.isAlwaysListening && microphoneIsGranted() && voiceInput.isSpeechRecognitionAvailable
+
+    private fun microphoneIsGranted(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     // region Overlay windows
 
     private fun addOverlayWindows() {
         val screenBounds = windowManager.maximumWindowMetrics.bounds
 
-        val newCursorOverlayView = CursorOverlayView(this)
+        val newCursorOverlayView = CursorOverlayView(overlayContext)
         val newCursorOverlayLayoutParams = WindowManager.LayoutParams(
             screenBounds.width(),
             screenBounds.height(),
@@ -173,7 +203,7 @@ class ClickyOverlayService : Service() {
 
         val bubbleWindowSize = dp(76f).toInt()
         val newBuddyBubbleView = BuddyBubbleView(
-            context = this,
+            context = overlayContext,
             onHoldToTalkStarted = ::handleHoldToTalkStarted,
             onHoldToTalkReleased = ::handleHoldToTalkReleased,
             onQuickTap = ::handleBubbleQuickTap,
@@ -187,7 +217,7 @@ class ClickyOverlayService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                // Lets Clicky notice the user tapping the thing it pointed at, so the cursor can fly home.
+                // Lets Clicky notice the user touching the phone: the next guided step, or taking over.
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
@@ -196,10 +226,8 @@ class ClickyOverlayService : Service() {
             gravity = Gravity.TOP or Gravity.START
             fitInsetsTypes = 0
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            x = bubbleXForEdge(isOnLeftEdge = clickySettings.savedBubbleIsOnLeftEdge, bubbleWindowSize = bubbleWindowSize)
-            y = (screenBounds.height() * clickySettings.savedBubbleVerticalPositionFraction).toInt()
-                .coerceIn(0, screenBounds.height() - bubbleWindowSize)
             title = "Clicky bubble"
+            moveToSavedBubblePosition(this)
         }
         windowManager.addView(newBuddyBubbleView, newBuddyBubbleLayoutParams)
         buddyBubbleView = newBuddyBubbleView
@@ -222,6 +250,21 @@ class ClickyOverlayService : Service() {
         cursorOverlayView = null
     }
 
+    /** While Clicky taps by itself, the bubble lets touches through so a tap can never land on it. */
+    private fun setBubbleTouchable(isTouchable: Boolean) {
+        val bubbleView = buddyBubbleView ?: return
+        val bubbleLayoutParams = buddyBubbleLayoutParams ?: return
+        val notTouchableFlag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val updatedFlags = if (isTouchable) {
+            bubbleLayoutParams.flags and notTouchableFlag.inv()
+        } else {
+            bubbleLayoutParams.flags or notTouchableFlag
+        }
+        if (updatedFlags == bubbleLayoutParams.flags) return
+        bubbleLayoutParams.flags = updatedFlags
+        windowManager.updateViewLayout(bubbleView, bubbleLayoutParams)
+    }
+
     private fun bubbleCenterOnScreen(): PointF {
         val bubbleView = buddyBubbleView ?: return PointF(0f, 0f)
         val bubbleLocationOnScreen = IntArray(2)
@@ -230,6 +273,14 @@ class ClickyOverlayService : Service() {
             bubbleLocationOnScreen[0] + bubbleView.width / 2f,
             bubbleLocationOnScreen[1] + bubbleView.height / 2f,
         )
+    }
+
+    /** Puts the bubble on its saved edge, at its saved height on the current screen. */
+    private fun moveToSavedBubblePosition(bubbleLayoutParams: WindowManager.LayoutParams) {
+        val screenHeight = windowManager.maximumWindowMetrics.bounds.height()
+        bubbleLayoutParams.x = bubbleXForEdge(clickySettings.savedBubbleIsOnLeftEdge, bubbleLayoutParams.width)
+        bubbleLayoutParams.y = (screenHeight * clickySettings.savedBubbleVerticalPositionFraction).toInt()
+            .coerceIn(0, screenHeight - bubbleLayoutParams.height)
     }
 
     /** The bubble hugs an edge, poking a little past it so it doesn't cover much of the app underneath. */
@@ -284,9 +335,7 @@ class ClickyOverlayService : Service() {
         }
         buddyBubbleView?.let { bubbleView ->
             buddyBubbleLayoutParams?.let { bubbleLayoutParams ->
-                bubbleLayoutParams.x = bubbleXForEdge(clickySettings.savedBubbleIsOnLeftEdge, bubbleLayoutParams.width)
-                bubbleLayoutParams.y = (screenBounds.height() * clickySettings.savedBubbleVerticalPositionFraction).toInt()
-                    .coerceIn(0, screenBounds.height() - bubbleLayoutParams.height)
+                moveToSavedBubblePosition(bubbleLayoutParams)
                 windowManager.updateViewLayout(bubbleView, bubbleLayoutParams)
             }
         }
@@ -294,41 +343,40 @@ class ClickyOverlayService : Service() {
 
     // endregion
 
-    // region Bubble gestures
+    // region What the user does
 
     private fun handleHoldToTalkStarted() {
-        // Talking in the middle of a guided task is feedback on it, so the task stays.
-        interruptCurrentAnswer(endGuidedTask = false)
+        // Talking in the middle of a task is feedback on it, so the task stays.
+        stopCurrentWork(endTask = false)
         typeQuestionPanel.dismiss()
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            endGuidedTask()
+        if (!microphoneIsGranted()) {
+            endTask()
             showCaptionForAWhile("i need microphone access to hear you. open the clicky app to turn it on, or tap me to type.")
             return
         }
-        if (!pushToTalkListener.isSpeechRecognitionAvailable) {
-            endGuidedTask()
+        if (!voiceInput.isSpeechRecognitionAvailable) {
+            endTask()
             showCaptionForAWhile("this phone has no speech recognizer i can use. tap me to type instead.")
             return
         }
         buddyVoiceState = BuddyVoiceState.Listening
-        pushToTalkListener.startListening()
+        voiceInput.startHoldToTalk()
     }
 
     private fun handleHoldToTalkReleased() {
         if (buddyVoiceState != BuddyVoiceState.Listening) return
         buddyVoiceState = BuddyVoiceState.Thinking
-        currentAnswerJob?.cancel()
-        currentAnswerJob = serviceScope.launch {
-            val spokenQuestion = pushToTalkListener.finishListeningAndGetTranscript()
-            if (spokenQuestion.isBlank()) {
+        launchSteps {
+            val spokenRequest = voiceInput.finishHoldToTalk()
+            if (spokenRequest.isBlank()) {
                 // The cursor already left its step, so there is nothing to carry on from.
-                endGuidedTask()
+                endTask()
                 buddyVoiceState = BuddyVoiceState.Idle
                 showCaptionForAWhile("i didn't catch that. hold me while you talk, or tap me to type.")
-                return@launch
+                return@launchSteps
             }
-            answerQuestionAboutScreen(messageForAi(spokenQuestion), userText = spokenQuestion)
+            runSteps(firstStepFor(spokenRequest))
         }
     }
 
@@ -336,201 +384,424 @@ class ClickyOverlayService : Service() {
         val clickyIsBusy = buddyVoiceState != BuddyVoiceState.Idle
         val cursorIsOut = cursorOverlayView?.isPointing == true
         when {
-            // Tapping a talking, thinking or guiding Clicky means "stop".
-            clickyIsBusy || cursorIsOut || activeGuidedTask != null -> interruptCurrentAnswer()
+            // Tapping a talking, thinking, guiding or working Clicky means "stop".
+            clickyIsBusy || cursorIsOut || activeTask != null -> stopCurrentWork(endTask = true)
             typeQuestionPanel.isShowing -> typeQuestionPanel.dismiss()
             else -> {
                 cursorOverlayView?.hideCaption()
-                typeQuestionPanel.show { typedQuestion ->
-                    // Only one answer at a time: a newer question replaces an unfinished one.
-                    currentAnswerJob?.cancel()
-                    currentAnswerJob = serviceScope.launch {
-                        answerQuestionAboutScreen(messageForAi(typedQuestion), userText = typedQuestion)
-                    }
-                }
+                typeQuestionPanel.show(::askClicky)
             }
         }
     }
 
     /**
-     * The user touched somewhere else on the phone, most likely the thing
-     * Clicky pointed at. In a guided task that means "next step"; otherwise
-     * the cursor's job is done and it flies home.
+     * The user touched somewhere else on the phone. In a guided task that
+     * means they did the step; while Clicky is acting it means they're taking
+     * over; otherwise a cursor that is still out flies home.
      */
     private fun handleTouchOutsideBubble() {
-        if (cursorOverlayView?.isPointing != true) return
-        if (buddyVoiceState == BuddyVoiceState.Thinking) return
-        pendingCursorReturnJob?.cancel()
-        activeGuidedTask?.let { guidedTask ->
-            lookAgainForTheNextStep(guidedTask)
-            return
-        }
-        returnCursorToBubble()
-        if (buddyVoiceState == BuddyVoiceState.Idle) cursorOverlayView?.hideCaption()
-    }
+        if (SystemClock.uptimeMillis() < ignoreOutsideTouchesUntilUptimeMillis) return
+        val task = activeTask
+        when {
+            task != null && task.isWaitingForUserTouch && buddyVoiceState != BuddyVoiceState.Thinking ->
+                lookAgainAfterUserTouch(task)
 
-    /** A new question starts a guided task; one asked in the middle of a task is feedback on it. */
-    private fun messageForAi(userText: String): String {
-        val ongoingGuidedTask = activeGuidedTask ?: run {
-            activeGuidedTask = GuidedTask(goal = userText)
-            return userText
-        }
-        ongoingGuidedTask.feedbackDuringTask += userText
-        return CompanionPrompt.guidedTaskFeedbackMessage(
-            goal = ongoingGuidedTask.goal,
-            finishedStepCount = ongoingGuidedTask.finishedStepCount,
-            userFeedback = userText,
-        )
-    }
+            task != null && task.actionCount > 0 && !task.isWaitingForUserTouch -> {
+                stopCurrentWork(endTask = true)
+                showCaptionForAWhile("okay, it's all yours.", visibleMillis = 2_500)
+            }
 
-    private fun lookAgainForTheNextStep(guidedTask: GuidedTask) {
-        // Stop talking about the step they already did. stopSpeaking() runs its
-        // finish callback right away, so the idle timeout it arms is cancelled after it.
-        clickyVoice.stopSpeaking()
-        guidedTaskIdleTimeoutJob?.cancel()
-        pendingCaptionHideJob?.cancel()
-        cursorOverlayView?.hideCaption()
-        returnCursorToBubble()
-        guidedTask.finishedStepCount += 1
-        buddyVoiceState = BuddyVoiceState.Thinking
-
-        currentAnswerJob?.cancel()
-        currentAnswerJob = serviceScope.launch {
-            // The touch is reported as the finger goes down: give the app time to react to it.
-            delay(GUIDED_STEP_REACTION_MILLIS)
-            answerQuestionAboutScreen(
-                messageForAi = CompanionPrompt.guidedTaskNextStepMessage(
-                    goal = guidedTask.goal,
-                    finishedStepCount = guidedTask.finishedStepCount,
-                    feedbackDuringTask = guidedTask.feedbackDuringTask,
-                ),
-                userText = "(did that step)",
-                maximumScreenSettleWaitMillis = GUIDED_STEP_SCREEN_SETTLE_MAXIMUM_MILLIS,
-            )
+            cursorOverlayView?.isPointing == true && buddyVoiceState != BuddyVoiceState.Thinking -> {
+                returnCursorToBubble()
+                if (buddyVoiceState == BuddyVoiceState.Idle) cursorOverlayView?.hideCaption()
+            }
         }
     }
 
-    private fun endGuidedTask() {
-        activeGuidedTask = null
-        guidedTaskIdleTimeoutJob?.cancel()
-        guidedTaskIdleTimeoutJob = null
+    /**
+     * Always listening: show what Clicky is hearing while it's idle. "Stop" waits for the
+     * finished sentence, because a partial "stop" may still become "stop the timer".
+     */
+    private fun handlePartialTranscript(partialTranscript: String) {
+        if (activeTask == null && buddyVoiceState == BuddyVoiceState.Idle && !typeQuestionPanel.isShowing) {
+            showCaptionForAWhile(HeardSpeech.withoutWakeWord(partialTranscript), visibleMillis = 2_000)
+        }
     }
 
-    /** A guided task nobody touches for a while is over: the cursor shouldn't hover forever. */
-    private fun armGuidedTaskIdleTimeout() {
-        guidedTaskIdleTimeoutJob?.cancel()
-        guidedTaskIdleTimeoutJob = serviceScope.launch {
-            delay(GUIDED_TASK_IDLE_TIMEOUT_MILLIS)
-            endGuidedTask()
-            cursorOverlayView?.hideCaption()
-            returnCursorToBubble()
+    /** Always listening: the user finished a sentence. No "hey clicky" needed, but it's fine to say it. */
+    private fun handleUtteranceHeard(heardSentence: String) {
+        val request = HeardSpeech.withoutWakeWord(heardSentence)
+        val task = activeTask
+        when {
+            HeardSpeech.isStopRequest(heardSentence) -> if (clickyHasSomethingToStop()) stopBecauseUserSaidSo()
+            request.isBlank() -> if (HeardSpeech.startsWithWakeWord(heardSentence)) {
+                showCaptionForAWhile("i'm listening.", visibleMillis = 2_500)
+            }
+            // They're typing a question; whatever was said nearby isn't it.
+            typeQuestionPanel.isShowing -> Unit
+            // Clicky is in the middle of a step: pass this along with the next one instead of dropping that step.
+            task != null && buddyVoiceState == BuddyVoiceState.Thinking -> {
+                task.feedbackDuringTask += request
+                task.feedbackNotYetSent += request
+            }
+
+            else -> askClicky(request)
         }
+    }
+
+    private fun clickyHasSomethingToStop(): Boolean =
+        activeTask != null || buddyVoiceState != BuddyVoiceState.Idle || cursorOverlayView?.isPointing == true
+
+    private fun stopBecauseUserSaidSo() {
+        stopCurrentWork(endTask = true)
+        showCaptionForAWhile("okay, stopped.", visibleMillis = 2_000)
     }
 
     // endregion
 
-    // region Answer pipeline
+    // region Tasks
 
-    /**
-     * Hide Clicky -> grab one screen frame -> ask the AI -> fly the cursor to
-     * whatever it pointed at -> speak the reply while showing it as a caption.
-     *
-     * [messageForAi] is what the model reads; [userText] is what the
-     * conversation history remembers the user saying.
-     */
-    private suspend fun answerQuestionAboutScreen(
-        messageForAi: String,
-        userText: String,
-        maximumScreenSettleWaitMillis: Long = FIRST_ANSWER_SCREEN_SETTLE_MAXIMUM_MILLIS,
-    ) {
-        buddyVoiceState = BuddyVoiceState.Thinking
+    /** A typed or spoken request: starts a task, or is feedback on the one in progress. */
+    private fun askClicky(userRequest: String) {
+        launchSteps { runSteps(firstStepFor(userRequest)) }
+    }
+
+    private fun firstStepFor(userRequest: String): StepRequest {
+        val ongoingTask = activeTask
+        if (ongoingTask == null) {
+            activeTask = ClickyTask(goal = userRequest)
+            return StepRequest(messageForAi = userRequest, rememberedUserText = userRequest)
+        }
+        ongoingTask.feedbackDuringTask += userRequest
+        return StepRequest(
+            messageForAi = CompanionPrompt.feedbackDuringTaskMessage(
+                goal = ongoingTask.goal,
+                finishedStepCount = ongoingTask.finishedStepCount,
+                userFeedback = userRequest,
+            ),
+            rememberedUserText = userRequest,
+        )
+    }
+
+    private fun lookAgainAfterUserTouch(task: ClickyTask) {
+        // Stop talking about the step they already did. stopSpeaking() runs its
+        // finish callback right away, so the idle timeout it arms is cancelled after it.
+        clickyVoice.stopSpeaking()
+        taskIdleTimeoutJob?.cancel()
         pendingCaptionHideJob?.cancel()
         cursorOverlayView?.hideCaption()
         returnCursorToBubble()
+        task.finishedStepCount += 1
+        task.isWaitingForUserTouch = false
+        buddyVoiceState = BuddyVoiceState.Thinking
+
+        launchSteps {
+            // The touch is reported as the finger goes down: give the app time to react to it.
+            delay(USER_TOUCH_REACTION_MILLIS)
+            // Built after the wait, so it includes anything the user said meanwhile.
+            val nextStepMessage = CompanionPrompt.nextStepAfterUserTouchMessage(
+                goal = task.goal,
+                finishedStepCount = task.finishedStepCount,
+                feedbackDuringTask = task.feedbackDuringTask,
+            )
+            runSteps(StepRequest(nextStepMessage, nextStepMessage, STEP_SCREEN_SETTLE_MAXIMUM_MILLIS))
+        }
+    }
+
+    /** Only one line of work at a time: a newer request replaces an unfinished one. */
+    private fun launchSteps(steps: suspend () -> Unit) {
+        currentStepsJob?.cancel()
+        currentStepsJob = serviceScope.launch { steps() }
+    }
+
+    /** Runs a step and every step that follows on its own, until Clicky waits for the user or the task ends. */
+    private suspend fun runSteps(firstStep: StepRequest) {
+        var nextStep: StepRequest? = firstStep
+        while (nextStep != null) nextStep = runStep(nextStep)
+    }
+
+    /**
+     * Hide Clicky -> grab one screen frame -> ask the AI -> point, act or
+     * answer. Returns the next step when Clicky should keep going by itself.
+     */
+    private suspend fun runStep(step: StepRequest): StepRequest? {
+        buddyVoiceState = BuddyVoiceState.Thinking
+        pendingCaptionHideJob?.cancel()
+        taskIdleTimeoutJob?.cancel()
+        val task = activeTask
+        val activeScreenCaptureSession = screenCaptureSession
+        if (task == null || activeScreenCaptureSession == null) {
+            buddyVoiceState = BuddyVoiceState.Idle
+            return null
+        }
+        val wasWaitingForUserTouch = task.isWaitingForUserTouch
+        task.isWaitingForUserTouch = false
+        task.feedbackNotYetSent.clear()
 
         val aiEndpointSettings = clickySettings.loadAiEndpointSettings()
         if (!aiEndpointSettings.isComplete) {
-            endGuidedTask()
+            endTask()
             buddyVoiceState = BuddyVoiceState.Idle
             showCaptionForAWhile("i don't have an ai to think with yet. open the clicky app and add one under \"your ai\".")
-            return
+            return null
         }
 
-        val activeScreenCaptureSession = screenCaptureSession ?: return
-        try {
-            val capturedScreenFrame = captureScreenWithoutClicky(activeScreenCaptureSession, maximumScreenSettleWaitMillis)
+        return try {
+            val capturedScreenFrame = captureScreenWithoutClicky(activeScreenCaptureSession, step.maximumScreenSettleWaitMillis)
             Log.i(
                 LOG_TAG,
                 "Asking ${aiEndpointSettings.modelName} with a " +
                     "${capturedScreenFrame.screenshotWidthInPixels}x${capturedScreenFrame.screenshotHeightInPixels} screenshot",
             )
-
             val fullModelReplyText = visionChatClient.askAboutScreenshot(
                 aiEndpointSettings = aiEndpointSettings,
-                systemPrompt = CompanionPrompt.companionVoiceResponseSystemPrompt,
+                systemPrompt = CompanionPrompt.systemPrompt(
+                    canActOnScreen = ClickyAccessibilityService.connectedService != null,
+                    isAlwaysListening = shouldAlwaysListen(),
+                ),
                 conversationHistory = conversationHistory.toList(),
                 screenshotJpegBytes = capturedScreenFrame.jpegBytes,
                 screenshotWidthInPixels = capturedScreenFrame.screenshotWidthInPixels,
                 screenshotHeightInPixels = capturedScreenFrame.screenshotHeightInPixels,
-                userQuestion = messageForAi,
+                userQuestion = step.messageForAi,
             )
-            val pointingParseResult = PointTagParser.parse(fullModelReplyText)
-            Log.i(
-                LOG_TAG,
-                "Pointing: ${pointingParseResult.coordinate} \"${pointingParseResult.elementLabel}\"" +
-                    if (pointingParseResult.isTaskFinished) " (task done)" else "",
-            )
-
-            val spokenReplyText = pointingParseResult.spokenText.ifBlank {
-                when {
-                    pointingParseResult.isTaskFinished -> "all done."
-                    else -> pointingParseResult.elementLabel?.let { "right here, the $it." } ?: "hmm, i'm not sure."
-                }
-            }
-
-            // A reply that points keeps the guided task going; anything else ends it.
-            if (pointingParseResult.coordinate == null) endGuidedTask()
-
-            // Text-only history, last ten exchanges, tag stripped: same as the Mac app.
-            conversationHistory.addLast(ConversationExchange(userText, spokenReplyText))
-            while (conversationHistory.size > MAXIMUM_REMEMBERED_EXCHANGES) conversationHistory.removeFirst()
-
-            pointingParseResult.coordinate?.let { screenshotCoordinate ->
-                val targetScreenPoint = ScreenshotToScreenCoordinateMapper.mapToScreen(
-                    screenshotCoordinate = screenshotCoordinate,
-                    screenshotWidthInPixels = capturedScreenFrame.screenshotWidthInPixels,
-                    screenshotHeightInPixels = capturedScreenFrame.screenshotHeightInPixels,
-                    screenWidthInPixels = capturedScreenFrame.screenWidthInPixels,
-                    screenHeightInPixels = capturedScreenFrame.screenHeightInPixels,
-                )
-                buddyBubbleView?.isCursorAwayPointing = true
-                cursorOverlayView?.flyCursorToTarget(
-                    bubbleCenterScreenPoint = bubbleCenterOnScreen(),
-                    targetScreenPoint = PointF(targetScreenPoint.x, targetScreenPoint.y),
-                    elementLabel = pointingParseResult.elementLabel,
-                )
-            }
-
-            buddyVoiceState = BuddyVoiceState.Speaking
-            cursorOverlayView?.showCaption(spokenReplyText)
-            clickyVoice.speak(spokenReplyText) {
-                buddyVoiceState = BuddyVoiceState.Idle
-                if (activeGuidedTask != null) {
-                    // The caption is this step's instruction: keep it up until they do it.
-                    armGuidedTaskIdleTimeout()
-                } else {
-                    scheduleCaptionHide(afterMillis = 3_000)
-                    schedulePointingCursorReturn(afterMillis = 8_000)
-                }
-            }
+            val clickyReply = ClickyReplyParser.parse(fullModelReplyText)
+            Log.i(LOG_TAG, "Reply: ${clickyReply.action}")
+            respondTo(clickyReply, capturedScreenFrame, step, task, wasWaitingForUserTouch)
         } catch (cancellationException: CancellationException) {
             throw cancellationException
-        } catch (answerException: Exception) {
-            Log.w(LOG_TAG, "Answer failed", answerException)
-            endGuidedTask()
+        } catch (stepException: Exception) {
+            Log.w(LOG_TAG, "Step failed", stepException)
+            endTask()
             buddyVoiceState = BuddyVoiceState.Idle
-            showCaptionForAWhile(friendlyErrorCaption(answerException), visibleMillis = 6_000)
+            returnCursorToBubble()
+            showCaptionForAWhile(friendlyErrorCaption(stepException), visibleMillis = 6_000)
+            null
         }
+    }
+
+    private suspend fun respondTo(
+        clickyReply: ClickyReply,
+        capturedScreenFrame: CapturedScreenFrame,
+        step: StepRequest,
+        task: ClickyTask,
+        wasWaitingForUserTouch: Boolean,
+    ): StepRequest? {
+        val action = clickyReply.action
+        if (action == ClickyAction.Ignore) {
+            buddyVoiceState = BuddyVoiceState.Idle
+            if (wasWaitingForUserTouch) {
+                // Overheard chatter in the middle of a guided task: keep waiting for the user's tap.
+                task.isWaitingForUserTouch = true
+                armTaskIdleTimeout()
+            } else {
+                // The "request" that started this task was only chatter.
+                endTask()
+            }
+            return null
+        }
+
+        // Mid-task, a reply that describes an action but forgot its tag gets one more chance.
+        if (action == ClickyAction.Nothing && !clickyReply.endsWithTag && task.actionCount > 0 && !step.isMissingTagRetry) {
+            Log.i(LOG_TAG, "Reply had no tag; asking again")
+            val retryMessage = CompanionPrompt.missingTagMessage(task.goal, clickyReply.spokenText)
+            return StepRequest(retryMessage, retryMessage, STEP_SCREEN_SETTLE_MAXIMUM_MILLIS, isMissingTagRetry = true)
+        }
+
+        val replyText = clickyReply.spokenText.ifBlank {
+            when (action) {
+                is ClickyAction.Point -> action.label?.let { "right here, the $it." } ?: "right here."
+                ClickyAction.Done -> "all done."
+                ClickyAction.Nothing -> "hmm, i'm not sure."
+                else -> "on it."
+            }
+        }
+        // Text-only history of the last ten exchanges, like the Mac app, but with the tags kept:
+        // models copy the format of their own earlier replies, and without tags they stop acting.
+        conversationHistory.addLast(ConversationExchange(step.rememberedUserText, clickyReply.replyForHistory.ifBlank { replyText }))
+        while (conversationHistory.size > MAXIMUM_REMEMBERED_EXCHANGES) conversationHistory.removeFirst()
+
+        if (action is ClickyAction.DeviceAction) return actAndPrepareNextStep(action, replyText, capturedScreenFrame, task)
+
+        // A point, an answer, or done. The user said something while this step was
+        // being worked out: answer that before waiting or finishing.
+        if (task.feedbackNotYetSent.isNotEmpty()) return feedbackStep(task)
+        if (action is ClickyAction.Point) {
+            pointAndWaitForUserTouch(action, replyText, capturedScreenFrame, task)
+        } else {
+            finishTask(replyText)
+        }
+        return null
+    }
+
+    private fun feedbackStep(task: ClickyTask): StepRequest {
+        val unsentFeedback = task.feedbackNotYetSent.joinToString("; ")
+        task.feedbackNotYetSent.clear()
+        return StepRequest(
+            messageForAi = CompanionPrompt.feedbackDuringTaskMessage(task.goal, task.finishedStepCount, unsentFeedback),
+            rememberedUserText = unsentFeedback,
+        )
+    }
+
+    private fun pointAndWaitForUserTouch(
+        point: ClickyAction.Point,
+        replyText: String,
+        capturedScreenFrame: CapturedScreenFrame,
+        task: ClickyTask,
+    ) {
+        buddyBubbleView?.isCursorAwayPointing = true
+        cursorOverlayView?.flyCursorToTarget(
+            bubbleCenterScreenPoint = bubbleCenterOnScreen(),
+            targetScreenPoint = screenPointFor(point.coordinate, capturedScreenFrame),
+            elementLabel = point.label,
+        )
+        task.isWaitingForUserTouch = true
+        speak(replyText) {
+            // The caption is this step's instruction: keep it up until they do it.
+            if (activeTask === task) armTaskIdleTimeout()
+        }
+    }
+
+    private fun finishTask(replyText: String) {
+        endTask()
+        returnCursorToBubble()
+        speak(replyText) { scheduleCaptionHide(afterMillis = 3_000) }
+    }
+
+    /** Does what the AI asked for, then returns the step that looks at the result. */
+    private suspend fun actAndPrepareNextStep(
+        action: ClickyAction.DeviceAction,
+        replyText: String,
+        capturedScreenFrame: CapturedScreenFrame,
+        task: ClickyTask,
+    ): StepRequest? {
+        val accessibilityService = ClickyAccessibilityService.connectedService
+        if (accessibilityService == null) {
+            finishTask("i can't tap for you yet. switch on \"tap for you\" in the clicky app and i'll do it myself.")
+            return null
+        }
+        if (task.actionCount >= MAXIMUM_ACTIONS_PER_TASK) {
+            finishTask("that's taken a lot of steps, so i'm stopping here. tell me how you'd like to carry on.")
+            return null
+        }
+        task.actionCount += 1
+
+        // Shown, not spoken: the user watches it happen.
+        cursorOverlayView?.showCaption(replyText)
+        val actionReport = carryOut(action, accessibilityService, capturedScreenFrame)
+        Log.i(LOG_TAG, "Did: $actionReport")
+        task.finishedStepCount += 1
+
+        // Give the app a moment to start reacting; the next screenshot then waits for it to settle.
+        delay(AFTER_ACTION_REACTION_MILLIS)
+        val nextStepMessage = CompanionPrompt.nextStepAfterActionMessage(
+            goal = task.goal,
+            finishedStepCount = task.finishedStepCount,
+            actionReport = actionReport,
+            feedbackDuringTask = task.feedbackDuringTask,
+        )
+        return StepRequest(nextStepMessage, nextStepMessage, STEP_SCREEN_SETTLE_MAXIMUM_MILLIS)
+    }
+
+    /** Performs [action] and describes what happened, for the AI's next look at the screen. */
+    private suspend fun carryOut(
+        action: ClickyAction.DeviceAction,
+        accessibilityService: ClickyAccessibilityService,
+        capturedScreenFrame: CapturedScreenFrame,
+    ): String = when (action) {
+        is ClickyAction.Tap -> {
+            val tapPoint = screenPointFor(action.coordinate, capturedScreenFrame)
+            flyCursorQuicklyTo(tapPoint, action.label)
+            val targetName = action.label?.let { "\"$it\"" } ?: "the spot you chose"
+            if (gestureAsClicky { accessibilityService.tap(tapPoint) }) {
+                "you tapped $targetName"
+            } else {
+                "your tap on $targetName didn't go through"
+            }
+        }
+
+        is ClickyAction.Type -> {
+            val fieldPoint = screenPointFor(action.fieldCoordinate, capturedScreenFrame)
+            flyCursorQuicklyTo(fieldPoint, "typing")
+            val typingResult = if (gestureAsClicky { accessibilityService.tap(fieldPoint) }) {
+                accessibilityService.typeIntoFocusedField(action.text, action.pressEnter)
+            } else {
+                ClickyAccessibilityService.TypingResult.NoTextField
+            }
+            when (typingResult) {
+                ClickyAccessibilityService.TypingResult.NoTextField ->
+                    "you tried to type \"${action.text}\", but no text field took it"
+                ClickyAccessibilityService.TypingResult.PasswordField ->
+                    "that's a password field, so you didn't type into it. ask the user to type it themselves"
+                ClickyAccessibilityService.TypingResult.Typed ->
+                    if (action.pressEnter) "you typed \"${action.text}\" and pressed enter" else "you typed \"${action.text}\""
+            }
+        }
+
+        is ClickyAction.Scroll -> {
+            val directionName = action.direction.name.lowercase()
+            if (gestureAsClicky { accessibilityService.scroll(action.direction) }) {
+                "you scrolled $directionName"
+            } else {
+                "your scroll $directionName didn't go through"
+            }
+        }
+
+        is ClickyAction.OpenApp -> appLauncher.open(action.appName)
+            ?.let { openedApp -> "you opened ${openedApp.label}" }
+            ?: "there's no app called \"${action.appName}\" on this phone"
+
+        ClickyAction.Back -> if (accessibilityService.goBack()) "you went back" else "going back didn't work"
+        ClickyAction.Home -> if (accessibilityService.goHome()) "you went to the home screen" else "going home didn't work"
+        ClickyAction.Wait -> {
+            delay(LOADING_SCREEN_WAIT_MILLIS)
+            "you waited a moment for the screen to load"
+        }
+    }
+
+    /**
+     * Runs one of Clicky's own touch gestures. The bubble steps aside so the
+     * gesture can't land on it, and the touch isn't mistaken for the user
+     * taking over.
+     */
+    private suspend fun gestureAsClicky(gesture: suspend () -> Boolean): Boolean {
+        ignoreOutsideTouchesUntilUptimeMillis = Long.MAX_VALUE
+        setBubbleTouchable(false)
+        try {
+            // Let the window change reach the input system before the gesture starts.
+            delay(BUBBLE_STEP_ASIDE_MILLIS)
+            return gesture()
+        } finally {
+            ignoreOutsideTouchesUntilUptimeMillis = SystemClock.uptimeMillis() + OWN_GESTURE_ECHO_MILLIS
+            setBubbleTouchable(true)
+        }
+    }
+
+    private suspend fun flyCursorQuicklyTo(targetScreenPoint: PointF, label: String?) {
+        val overlayView = cursorOverlayView ?: return
+        buddyBubbleView?.isCursorAwayPointing = true
+        // A newer flight cancels this one without landing, so don't wait for it forever.
+        withTimeoutOrNull(CURSOR_FLIGHT_TIMEOUT_MILLIS) {
+            suspendCancellableCoroutine { continuation ->
+                overlayView.flyCursorToTarget(
+                    bubbleCenterScreenPoint = bubbleCenterOnScreen(),
+                    targetScreenPoint = targetScreenPoint,
+                    elementLabel = label,
+                    isQuick = true,
+                ) { if (continuation.isActive) continuation.resume(Unit) }
+            }
+        }
+    }
+
+    private fun screenPointFor(coordinate: ScreenshotPixelCoordinate, capturedScreenFrame: CapturedScreenFrame): PointF {
+        val screenPoint = ScreenshotToScreenCoordinateMapper.mapToScreen(
+            screenshotCoordinate = coordinate,
+            screenshotWidthInPixels = capturedScreenFrame.screenshotWidthInPixels,
+            screenshotHeightInPixels = capturedScreenFrame.screenshotHeightInPixels,
+            screenWidthInPixels = capturedScreenFrame.screenWidthInPixels,
+            screenHeightInPixels = capturedScreenFrame.screenHeightInPixels,
+        )
+        return PointF(screenPoint.x, screenPoint.y)
     }
 
     /**
@@ -557,26 +828,60 @@ class ClickyOverlayService : Service() {
         }
     }
 
-    private fun friendlyErrorCaption(answerException: Exception): String = when (answerException) {
-        is java.net.UnknownHostException -> "i couldn't reach your ai. is the phone online, and is the endpoint address right?"
-        is java.net.SocketTimeoutException -> "your ai took too long to answer. try again, or pick a faster model."
-        is VisionChatException -> "my ai said no: ${answerException.message?.take(160)}"
+    private fun friendlyErrorCaption(stepException: Exception): String = when (stepException) {
+        is UnknownHostException -> "i couldn't reach your ai. is the phone online, and is the endpoint address right?"
+        is SocketTimeoutException -> "your ai took too long to answer. try again, or pick a faster model."
+        is VisionChatException -> "that didn't work: ${stepException.message?.take(160)}"
         else -> "something went wrong while i was thinking. try again?"
     }
 
-    private fun interruptCurrentAnswer(endGuidedTask: Boolean = true) {
+    private fun endTask() {
+        activeTask = null
+        taskIdleTimeoutJob?.cancel()
+        taskIdleTimeoutJob = null
+    }
+
+    /** A guided task nobody touches for a while is over: the cursor shouldn't hover forever. */
+    private fun armTaskIdleTimeout() {
+        taskIdleTimeoutJob?.cancel()
+        taskIdleTimeoutJob = serviceScope.launch {
+            delay(TASK_IDLE_TIMEOUT_MILLIS)
+            endTask()
+            cursorOverlayView?.hideCaption()
+            returnCursorToBubble()
+        }
+    }
+
+    private fun stopCurrentWork(endTask: Boolean) {
         // End the task first: stopSpeaking() runs the reply's finish callback, which looks at it.
-        if (endGuidedTask) endGuidedTask()
-        currentAnswerJob?.cancel()
-        currentAnswerJob = null
-        pushToTalkListener.cancel()
+        if (endTask) endTask()
+        currentStepsJob?.cancel()
+        currentStepsJob = null
+        voiceInput.cancelHoldToTalk()
         clickyVoice.stopSpeaking()
         pendingCaptionHideJob?.cancel()
-        pendingCursorReturnJob?.cancel()
-        guidedTaskIdleTimeoutJob?.cancel()
+        taskIdleTimeoutJob?.cancel()
+        setBubbleTouchable(true)
+        ignoreOutsideTouchesUntilUptimeMillis = 0L
         cursorOverlayView?.hideCaption()
         returnCursorToBubble()
         buddyVoiceState = BuddyVoiceState.Idle
+    }
+
+    // endregion
+
+    // region Speech, caption and cursor
+
+    /** Speaks and captions [replyText]. Listening pauses meanwhile so Clicky doesn't hear itself. */
+    private fun speak(replyText: String, onFinished: () -> Unit) {
+        buddyVoiceState = BuddyVoiceState.Speaking
+        cursorOverlayView?.showCaption(replyText)
+        voiceInput.pauseWhileClickySpeaks()
+        clickyVoice.speak(replyText) {
+            voiceInput.resumeAfterClickySpoke()
+            buddyVoiceState = BuddyVoiceState.Idle
+            onFinished()
+        }
     }
 
     private fun returnCursorToBubble() {
@@ -597,14 +902,6 @@ class ClickyOverlayService : Service() {
         pendingCaptionHideJob = serviceScope.launch {
             delay(afterMillis)
             cursorOverlayView?.hideCaption()
-        }
-    }
-
-    private fun schedulePointingCursorReturn(afterMillis: Long) {
-        pendingCursorReturnJob?.cancel()
-        pendingCursorReturnJob = serviceScope.launch {
-            delay(afterMillis)
-            returnCursorToBubble()
         }
     }
 
@@ -634,10 +931,13 @@ class ClickyOverlayService : Service() {
             Intent(this, ClickyOverlayService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE,
         )
+        val notificationText = getString(
+            if (shouldAlwaysListen()) R.string.notification_text_always_listening else R.string.notification_text,
+        )
         val ongoingNotification = Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_text))
+            .setContentText(notificationText)
             .setContentIntent(openAppPendingIntent)
             .setOngoing(true)
             .addAction(
@@ -646,20 +946,18 @@ class ClickyOverlayService : Service() {
             .build()
 
         // The microphone type may only be claimed once the user has granted the microphone.
-        val microphoneIsGranted =
-            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val foregroundServiceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
-            (if (microphoneIsGranted) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
+            (if (microphoneIsGranted()) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
         startForeground(NOTIFICATION_ID, ongoingNotification, foregroundServiceTypes)
     }
 
     // endregion
 
     override fun onDestroy() {
-        isShuttingDown = true
         mutableIsRunning.value = false
         serviceScope.cancel()
-        pushToTalkListener.destroy()
+        stopObservingAlwaysListening?.invoke()
+        voiceInput.destroy()
         clickyVoice.shutdown()
         removeOverlayWindows()
         screenCaptureSession?.stop()
@@ -667,14 +965,25 @@ class ClickyOverlayService : Service() {
         super.onDestroy()
     }
 
-    private fun dp(value: Float): Float =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
-
-    /** A multi-step task Clicky is walking the user through. */
-    private class GuidedTask(val goal: String) {
+    /** Something the user asked for, followed step by step until it's done. */
+    private class ClickyTask(val goal: String) {
         var finishedStepCount = 0
+        /** Actions Clicky did itself (taps, typing, ...), as opposed to steps the user tapped. */
+        var actionCount = 0
+        /** True while Clicky points and waits for the user to tap; false while it works. */
+        var isWaitingForUserTouch = false
         val feedbackDuringTask = mutableListOf<String>()
+        /** Said while a step was already on its way to the AI. */
+        val feedbackNotYetSent = mutableListOf<String>()
     }
+
+    /** One look at the screen: what to tell the AI, and what the conversation history keeps of it. */
+    private data class StepRequest(
+        val messageForAi: String,
+        val rememberedUserText: String,
+        val maximumScreenSettleWaitMillis: Long = FIRST_STEP_SCREEN_SETTLE_MAXIMUM_MILLIS,
+        val isMissingTagRetry: Boolean = false,
+    )
 
     companion object {
         private const val LOG_TAG = "Clicky"
@@ -686,11 +995,18 @@ class ClickyOverlayService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val MAXIMUM_REMEMBERED_EXCHANGES = 10
         private const val SCREEN_SETTLE_MILLIS = 60L
-        private const val FIRST_ANSWER_SCREEN_SETTLE_MAXIMUM_MILLIS = 1_200L
+        private const val FIRST_STEP_SCREEN_SETTLE_MAXIMUM_MILLIS = 1_200L
         // After a tap the app may open a new screen, which takes longer to settle.
-        private const val GUIDED_STEP_SCREEN_SETTLE_MAXIMUM_MILLIS = 2_000L
-        private const val GUIDED_STEP_REACTION_MILLIS = 450L
-        private const val GUIDED_TASK_IDLE_TIMEOUT_MILLIS = 120_000L
+        private const val STEP_SCREEN_SETTLE_MAXIMUM_MILLIS = 2_000L
+        private const val USER_TOUCH_REACTION_MILLIS = 450L
+        private const val AFTER_ACTION_REACTION_MILLIS = 250L
+        private const val LOADING_SCREEN_WAIT_MILLIS = 1_500L
+        private const val TASK_IDLE_TIMEOUT_MILLIS = 120_000L
+        // A loop guard: every action is another AI request, and a confused model could otherwise go on forever.
+        private const val MAXIMUM_ACTIONS_PER_TASK = 30
+        private const val BUBBLE_STEP_ASIDE_MILLIS = 32L
+        private const val OWN_GESTURE_ECHO_MILLIS = 400L
+        private const val CURSOR_FLIGHT_TIMEOUT_MILLIS = 1_000L
 
         private val mutableIsRunning = MutableStateFlow(false)
 
