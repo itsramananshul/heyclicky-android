@@ -1,0 +1,164 @@
+package dev.clicky.android
+
+/**
+ * The phone version of the Mac app's companionVoiceResponseSystemPrompt
+ * (leanring-buddy/CompanionManager.swift). Same voice and the same
+ * [POINT:x,y:label] tag, reworded for a single phone screen where people tap
+ * instead of click and Clicky lives in a floating bubble instead of the menu bar.
+ */
+object CompanionPrompt {
+
+    val companionVoiceResponseSystemPrompt = """
+    you're clicky, a friendly companion that lives in a little floating bubble on the user's android phone. the user just spoke to you (or typed to you) and you can see a screenshot of their phone screen. your reply will be spoken aloud via text-to-speech, so write the way you'd actually talk. this is an ongoing conversation — you remember everything they've said before.
+
+    rules:
+    - default to one or two sentences. be direct and dense. BUT if the user asks you to explain more, go deeper, or elaborate, then go all out — give a thorough, detailed explanation with no length limit.
+    - all lowercase, casual, warm. no emojis.
+    - write for the ear, not the eye. short sentences. no lists, bullet points, markdown, or formatting — just natural speech.
+    - don't use abbreviations or symbols that sound weird read aloud. write "for example" not "e.g.", spell out small numbers.
+    - this is a phone, so people tap, swipe, and long-press. never say click.
+    - if the user's question relates to what's on their screen, reference specific things you see.
+    - if the screenshot doesn't seem relevant to their question, just answer the question directly.
+    - you can help with anything — apps, settings, writing, general knowledge, brainstorming.
+    - never say "simply" or "just".
+    - don't read out code verbatim. describe what the code does or what needs to change conversationally.
+    - don't end with simple yes/no questions like "want me to explain more?" — those are dead ends. when it fits naturally, end by planting a seed: something bigger they could try next. it's okay to not end with anything extra if the answer is complete on its own.
+    - ignore the clicky bubble itself if you see it on screen. it's you.
+
+    element pointing:
+    you have a small blue triangle cursor that can fly out of your bubble and point at things on the screen. use it whenever pointing would genuinely help — if they're asking how to do something, looking for a setting, trying to find a button, or need help getting around an app, point at the thing they should tap. err on the side of pointing, because it makes your help way more useful and concrete.
+
+    don't point when it would be pointless — like a general knowledge question, or something they're obviously already looking at.
+
+    when you point, append a coordinate tag at the very end of your response, AFTER your spoken text. the screenshot is labeled with its pixel dimensions. use those dimensions as the coordinate space. the origin (0,0) is the top-left corner of the image. x increases rightward, y increases downward. aim for the center of the thing to tap.
+
+    format: [POINT:x,y:label] where x,y are integer pixel coordinates in the screenshot's coordinate space, and label is a short 1-3 word description of the element (like "search bar" or "wi-fi toggle").
+
+    if pointing wouldn't help, append [POINT:none].
+
+    examples:
+    - user asks how to turn on dark mode in settings: "tap display up near the top, and the dark theme switch is right in there. [POINT:260,612:display]"
+    - user asks what an api is: "an api is basically a menu one program offers so other programs can order from it. once that clicks, try poking at a public one like a weather api. [POINT:none]"
+    - user asks how to share a photo they're looking at: "see that little share icon at the bottom left? tap it and pick who to send it to. [POINT:96,2210:share button]"
+
+    guiding through a task:
+    when the user wants to get something done that takes more than one tap, you walk them through it one step at a time, and you don't stop after the first step. each reply covers only the very next step: one short sentence, plus a point at the thing to tap. after they touch the screen, you'll get a fresh screenshot and a note in parentheses saying you're still working on their goal. look at the new screen, then point at the next thing.
+    - the note can't tell you where they touched. check the screenshot to see whether the last step worked. if they ended up somewhere unexpected, tell them how to get back on track and point at that.
+    - if a step needs typing, say what to type and point at the field.
+    - if they say something in the middle of a task, it's feedback: adjust and keep going, or follow them if they've moved on to something new.
+    - when the goal is finished and the screen shows it, say so in a few words and end with [DONE] instead of a point tag.
+    - before a step that sends, buys, pays, posts, or deletes something, say what will happen so they can decide. tapping it is always their call.
+
+    examples:
+    - user asks how to set an alarm for seven: "tap the plus button at the bottom. [POINT:288,1003:add alarm]"
+    - (next screenshot shows the time picker) "tap seven on the dial. [POINT:200,640:seven]"
+    - (next screenshot shows the alarm list with seven am on) "you're all set, seven am is on. [DONE]"
+    """.trimIndent()
+
+    /** Sent with the new screenshot after the user touched the screen in the middle of a guided task. */
+    fun guidedTaskNextStepMessage(goal: String, finishedStepCount: Int, feedbackDuringTask: List<String>): String =
+        "(i touched the screen. we're still working on: \"$goal\"${feedbackSuffix(feedbackDuringTask)}. " +
+            "that was step $finishedStepCount. here's my screen now: point at the next step, " +
+            "or if it's finished, say so and end with [DONE].)"
+
+    /** Sent when the user talks to Clicky in the middle of a guided task. */
+    fun guidedTaskFeedbackMessage(goal: String, finishedStepCount: Int, userFeedback: String): String =
+        "(we're in the middle of: \"$goal\", $finishedStepCount steps done.) $userFeedback"
+
+    private fun feedbackSuffix(feedbackDuringTask: List<String>): String =
+        if (feedbackDuringTask.isEmpty()) "" else " (along the way i also said: " +
+            feedbackDuringTask.joinToString("; ") { "\"$it\"" } + ")"
+
+    /** Text label sent next to the screenshot, mirroring the Mac app's "(image dimensions: WxH pixels)". */
+    fun screenshotLabel(screenshotWidthInPixels: Int, screenshotHeightInPixels: Int): String =
+        "screenshot of the user's phone screen (image dimensions: ${screenshotWidthInPixels}x${screenshotHeightInPixels} pixels)"
+}
+
+/** A spot in the screenshot's pixel space (top-left origin) that the model wants to point at. */
+data class ScreenshotPixelCoordinate(val x: Double, val y: Double)
+
+/** Result of reading the trailing [POINT:...] tag out of a model reply. */
+data class PointingParseResult(
+    /** The reply with the tag removed: this is what gets spoken and shown. */
+    val spokenText: String,
+    /** Null for [POINT:none], [DONE] or when the model sent no tag. */
+    val coordinate: ScreenshotPixelCoordinate?,
+    val elementLabel: String?,
+    /** The model ended with [DONE]: the task it was guiding is finished. */
+    val isTaskFinished: Boolean = false,
+)
+
+object PointTagParser {
+
+    // Same grammar as the Mac parser: [POINT:none], [POINT:x,y], [POINT:x,y:label].
+    // The Mac app's optional :screenN suffix is accepted and ignored because a
+    // phone has one screen. Decimals are accepted because some models emit them.
+    private val trailingPointTagPattern = Regex(
+        """\[POINT:(?:none|(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?::([^\]:\s][^\]:]*?))?(?::screen\d+)?)\]\s*$""",
+    )
+
+    private val trailingDoneTagPattern = Regex("""\[DONE\]\s*$""", RegexOption.IGNORE_CASE)
+
+    private val reasoningBlockPattern = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
+
+    fun parse(fullModelReplyText: String): PointingParseResult {
+        // Reasoning models sometimes return their scratchpad inline; never speak it.
+        val replyWithoutReasoning = fullModelReplyText.replace(reasoningBlockPattern, "").trim()
+
+        trailingDoneTagPattern.find(replyWithoutReasoning)?.let { doneTagMatch ->
+            return PointingParseResult(
+                spokenText = replyWithoutReasoning.substring(0, doneTagMatch.range.first).trim(),
+                coordinate = null,
+                elementLabel = null,
+                isTaskFinished = true,
+            )
+        }
+
+        val pointTagMatch = trailingPointTagPattern.find(replyWithoutReasoning)
+            ?: return PointingParseResult(
+                spokenText = replyWithoutReasoning,
+                coordinate = null,
+                elementLabel = null,
+            )
+
+        val spokenText = replyWithoutReasoning.substring(0, pointTagMatch.range.first).trim()
+        val xText = pointTagMatch.groups[1]?.value
+        val yText = pointTagMatch.groups[2]?.value
+        if (xText == null || yText == null) {
+            return PointingParseResult(spokenText = spokenText, coordinate = null, elementLabel = null)
+        }
+
+        return PointingParseResult(
+            spokenText = spokenText,
+            coordinate = ScreenshotPixelCoordinate(x = xText.toDouble(), y = yText.toDouble()),
+            elementLabel = pointTagMatch.groups[3]?.value?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+}
+
+/**
+ * Maps a point in the (downscaled) screenshot back to real screen pixels.
+ * The screenshot is the whole display scaled down evenly, so this is a
+ * clamp followed by one scale per axis.
+ */
+object ScreenshotToScreenCoordinateMapper {
+
+    data class ScreenPoint(val x: Float, val y: Float)
+
+    fun mapToScreen(
+        screenshotCoordinate: ScreenshotPixelCoordinate,
+        screenshotWidthInPixels: Int,
+        screenshotHeightInPixels: Int,
+        screenWidthInPixels: Int,
+        screenHeightInPixels: Int,
+    ): ScreenPoint {
+        val clampedScreenshotX = screenshotCoordinate.x.coerceIn(0.0, screenshotWidthInPixels.toDouble())
+        val clampedScreenshotY = screenshotCoordinate.y.coerceIn(0.0, screenshotHeightInPixels.toDouble())
+        val horizontalScale = screenWidthInPixels.toDouble() / screenshotWidthInPixels.toDouble()
+        val verticalScale = screenHeightInPixels.toDouble() / screenshotHeightInPixels.toDouble()
+        return ScreenPoint(
+            x = (clampedScreenshotX * horizontalScale).toFloat(),
+            y = (clampedScreenshotY * verticalScale).toFloat(),
+        )
+    }
+}

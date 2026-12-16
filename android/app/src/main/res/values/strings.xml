@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Clicky</string>
+    <string name="notification_channel_name">Clicky is on</string>
+    <string name="notification_title">clicky is on</string>
+    <string name="notification_text">hold the bubble to talk, tap it to type.</string>
+    <string name="notification_stop">stop</string>
+</resources>

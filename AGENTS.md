@@ -76,6 +76,10 @@ Worker vars: `ELEVENLABS_VOICE_ID`
 | `AppBundleConfiguration.swift` | ~28 | Runtime configuration reader for keys stored in the app bundle Info.plist. |
 | `worker/src/index.ts` | ~142 | Cloudflare Worker proxy. Three routes: `/chat` (Claude), `/tts` (ElevenLabs), `/transcribe-token` (AssemblyAI temp token). |
 
+## Android App (`android/`)
+
+A separate Kotlin/Compose port of the core loop for phones: a floating bubble (hold to talk, tap to type), MediaProjection screenshots taken only when asked, Android SpeechRecognizer/TextToSpeech, any OpenAI-compatible vision endpoint, and the same `[POINT:x,y:label]` tag flying a blue cursor over other apps. It shares no code with the Mac target. See `android/README.md` for its files, build steps and platform limits. Build with `cd android && ./gradlew testDebugUnitTest assembleDebug` (JDK 21, Android SDK platform 37.2).
+
 ## Build & Run
 
 ```bash
